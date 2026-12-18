@@ -1,0 +1,97 @@
+import { ApiGateway, type GatewayResponse } from "./gateway.js";
+
+/**
+ * Scripted in-process demo (`npm run demo`): drives the gateway with a fake
+ * clock through auth, rate limiting, a burst ban, auto-unban, and the admin
+ * usage surface, printing every decision.
+ */
+async function main(): Promise<void> {
+  let nowMs = 1_700_000_000_000;
+  const gateway = new ApiGateway({
+    routes: [
+      { prefix: "/api", upstream: "echo", rateLimit: { capacity: 3, refillPerSecond: 1 } },
+      { prefix: "/billing", upstream: "echo" },
+    ],
+    upstreams: {
+      echo: (req) => ({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ upstreamPath: req.upstreamPath, method: req.method }),
+      }),
+    },
+    adminKey: "demo-admin-key",
+    abuse: { windowMs: 10_000, burstLimit: 6, banDurationMs: 30_000 },
+    now: () => nowMs,
+  });
+
+  const keyA = gateway.addKey({
+    apiKey: "demo-key-a-0001",
+    allowedPrefixes: ["/api"],
+    label: "key-a",
+  });
+  const keyB = gateway.addKey({
+    apiKey: "demo-key-b-0002",
+    allowedPrefixes: ["*"],
+    label: "key-b",
+  });
+
+  const call = async (
+    label: string,
+    path: string,
+    apiKey?: string,
+  ): Promise<GatewayResponse> => {
+    const res = await gateway.handle({
+      method: "GET",
+      path,
+      headers: apiKey === undefined ? {} : { "x-api-key": apiKey },
+    });
+    const extra =
+      res.headers["retry-after"] !== undefined
+        ? ` retry-after=${res.headers["retry-after"]}s`
+        : "";
+    console.log(`${label} GET ${path} -> ${res.status}${extra} ${res.body}`);
+    return res;
+  };
+
+  console.log("== auth ==");
+  await call("no-key  ", "/api/users");
+  await call("key-a   ", "/api/users", keyA.apiKey);
+  await call("key-a   ", "/billing/invoices", keyA.apiKey);
+
+  console.log("== rate limit: /api bucket capacity 3, refill 1/s (key-a already spent 1) ==");
+  await call("key-a   ", "/api/users", keyA.apiKey);
+  await call("key-a   ", "/api/users", keyA.apiKey);
+  await call("key-a   ", "/api/users", keyA.apiKey);
+  nowMs += 1000;
+  console.log("-- fake clock +1000ms: one token refilled --");
+  await call("key-a   ", "/api/users", keyA.apiKey);
+
+  console.log("== burst ban: key-b hammers /billing (limit 6 per 10s) ==");
+  for (let i = 0; i < 7; i += 1) {
+    await call("key-b   ", "/billing/invoices", keyB.apiKey);
+  }
+  nowMs += 31_000;
+  console.log("-- fake clock +31s: ban expired, auto-unban --");
+  await call("key-b   ", "/billing/invoices", keyB.apiKey);
+
+  console.log("== admin: usage ==");
+  const usage = await gateway.handle({
+    method: "GET",
+    path: "/admin/usage",
+    headers: { "x-admin-key": "demo-admin-key" },
+  });
+  console.log(usage.body);
+  console.log("== admin: active bans ==");
+  const bans = await gateway.handle({
+    method: "GET",
+    path: "/admin/bans",
+    headers: { "x-admin-key": "demo-admin-key" },
+  });
+  console.log(bans.body);
+  console.log(`== usage log: ${gateway.usageLog().length} JSONL entries ==`);
+}
+
+main().catch((err: unknown) => {
+  console.error(err);
+  process.exitCode = 1;
+});
