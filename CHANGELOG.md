@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0
+
+- Upstream resilience (opt-in per route or gateway-wide): per-route circuit breaker (failure-rate window opens it, cooldown admits a single half-open probe, probe outcome closes or re-opens), per-attempt timeouts that abort the upstream's `AbortSignal` and return `504 UPSTREAM_TIMEOUT`, and bounded exponential-backoff retries for idempotent methods only.
+- Open breakers fast-fail with `503 CIRCUIT_OPEN` + `Retry-After` before the token bucket, so fast-fails never consume client tokens; resilience responses carry `x-circuit-state` and `x-gateway-attempts`.
+- Metering gains `circuitOpenRejections`, `upstreamRetries`, and `upstreamTimeouts`; breaker state is exposed via `gateway.circuitStates()`, `gateway.resetCircuit()`, and `GET /admin/circuits`.
+- `UpstreamRequest` now carries a per-attempt `signal: AbortSignal`; `sleep` and `random` are injectable alongside `now` for deterministic timeout/backoff tests.
+- 21 new tests (50 total); demo extended with the breaker lifecycle and a retried request.
+
 ## 0.1.0
 
 - Initial release: route-table reverse-proxy core with longest-prefix matching and per-route method allowlists.

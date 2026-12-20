@@ -2,15 +2,29 @@ import { ApiGateway, type GatewayResponse } from "./gateway.js";
 
 /**
  * Scripted in-process demo (`npm run demo`): drives the gateway with a fake
- * clock through auth, rate limiting, a burst ban, auto-unban, and the admin
- * usage surface, printing every decision.
+ * clock through auth, rate limiting, a burst ban, auto-unban, the circuit
+ * breaker lifecycle, a retried request, and the admin surface, printing
+ * every decision.
  */
 async function main(): Promise<void> {
   let nowMs = 1_700_000_000_000;
+  const flakySequence = [500, 500, 200, 500];
+  let flakyFixed = 200;
+  const retrySequence = [500, 200];
   const gateway = new ApiGateway({
     routes: [
       { prefix: "/api", upstream: "echo", rateLimit: { capacity: 3, refillPerSecond: 1 } },
       { prefix: "/billing", upstream: "echo" },
+      {
+        prefix: "/flaky",
+        upstream: "flaky",
+        resilience: { failureRateThreshold: 0.5, minSamples: 4, cooldownMs: 30_000 },
+      },
+      {
+        prefix: "/retry",
+        upstream: "retry",
+        resilience: { maxRetries: 2, retryBaseDelayMs: 100 },
+      },
     ],
     upstreams: {
       echo: (req) => ({
@@ -18,10 +32,14 @@ async function main(): Promise<void> {
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ upstreamPath: req.upstreamPath, method: req.method }),
       }),
+      flaky: () => ({ status: flakySequence.shift() ?? flakyFixed, body: "flaky" }),
+      retry: () => ({ status: retrySequence.shift() ?? 200, body: "retry" }),
     },
     adminKey: "demo-admin-key",
     abuse: { windowMs: 10_000, burstLimit: 6, banDurationMs: 30_000 },
     now: () => nowMs,
+    sleep: () => Promise.resolve(),
+    random: () => 0,
   });
 
   const keyA = gateway.addKey({
@@ -49,7 +67,11 @@ async function main(): Promise<void> {
       res.headers["retry-after"] !== undefined
         ? ` retry-after=${res.headers["retry-after"]}s`
         : "";
-    console.log(`${label} GET ${path} -> ${res.status}${extra} ${res.body}`);
+    const circuit =
+      res.headers["x-circuit-state"] !== undefined
+        ? ` circuit=${res.headers["x-circuit-state"]} attempts=${res.headers["x-gateway-attempts"] ?? "-"}`
+        : "";
+    console.log(`${label} GET ${path} -> ${res.status}${extra}${circuit} ${res.body}`);
     return res;
   };
 
@@ -73,6 +95,29 @@ async function main(): Promise<void> {
   nowMs += 31_000;
   console.log("-- fake clock +31s: ban expired, auto-unban --");
   await call("key-b   ", "/billing/invoices", keyB.apiKey);
+
+  console.log("== circuit breaker: /flaky answers 500,500,200,500 (threshold 0.5, minSamples 4) ==");
+  for (let i = 0; i < 4; i += 1) {
+    await call("key-b   ", "/flaky/data", keyB.apiKey);
+  }
+  console.log("-- breaker open: next request fast-fails without touching the upstream --");
+  await call("key-b   ", "/flaky/data", keyB.apiKey);
+  nowMs += 30_000;
+  flakyFixed = 200;
+  console.log("-- fake clock +30s: cooldown over, half-open probe admitted --");
+  await call("key-b   ", "/flaky/data", keyB.apiKey);
+  await call("key-b   ", "/flaky/data", keyB.apiKey);
+
+  console.log("== retry: /retry answers 500 then 200 (idempotent GET, maxRetries 2) ==");
+  await call("key-b   ", "/retry/data", keyB.apiKey);
+
+  console.log("== admin: circuits ==");
+  const circuits = await gateway.handle({
+    method: "GET",
+    path: "/admin/circuits",
+    headers: { "x-admin-key": "demo-admin-key" },
+  });
+  console.log(circuits.body);
 
   console.log("== admin: usage ==");
   const usage = await gateway.handle({

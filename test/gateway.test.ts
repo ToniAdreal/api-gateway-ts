@@ -300,6 +300,9 @@ test("usage counters are exact across outcomes", async () => {
     forbidden: 1,
     bannedRejections: 0,
     upstreamErrors: 1,
+    circuitOpenRejections: 0,
+    upstreamRetries: 0,
+    upstreamTimeouts: 0,
   });
 });
 

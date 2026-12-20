@@ -1,9 +1,27 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import {
+  CircuitBreaker,
+  DEFAULT_RESILIENCE,
+  isIdempotentMethod,
+  retryDelayMs,
+  type CircuitSnapshot,
+  type ResilienceConfig,
+} from "./resilience.js";
+
+export {
+  CircuitBreaker,
+  DEFAULT_RESILIENCE,
+  isIdempotentMethod,
+  retryDelayMs,
+  type CircuitSnapshot,
+  type CircuitState,
+  type ResilienceConfig,
+} from "./resilience.js";
 
 /**
  * api-gateway-ts core.
  *
- * A route-table reverse-proxy core with four cross-cutting concerns, each
+ * A route-table reverse-proxy core with five cross-cutting concerns, each
  * pinned by behavior tests:
  *
  * 1. API-key auth — keys are stored only as SHA-256 hashes, compared in
@@ -16,6 +34,12 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
  * 4. Abuse detection — a burst-rate heuristic and an upstream-error-rate
  *    heuristic, either of which temporarily bans the key with a reason code.
  *    Bans expire on their own; attempts made while banned do not extend them.
+ * 5. Upstream resilience (opt-in per route) — a circuit breaker that
+ *    fast-fails while an upstream is failing, a per-attempt timeout whose
+ *    AbortSignal reaches the upstream handler, and bounded retries with
+ *    exponential backoff for idempotent methods only. Clock, sleep, and
+ *    jitter randomness are all injectable, so the whole state machine is
+ *    tested deterministically. See `resilience.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -45,6 +69,12 @@ export interface UpstreamRequest {
   headers: Record<string, string>;
   body: string;
   keyId: string;
+  /**
+   * Per-attempt abort signal. The gateway aborts it when the route's
+   * `timeoutMs` fires; cooperative handlers (e.g. `fetch` wrappers) should
+   * forward it so a timed-out attempt stops consuming the upstream.
+   */
+  signal: AbortSignal;
 }
 
 export interface UpstreamResponse {
@@ -73,6 +103,13 @@ export interface RouteConfig {
   methods?: string[];
   /** Optional per-route rate limit; falls back to the gateway default. */
   rateLimit?: RateLimitConfig;
+  /**
+   * Optional resilience policy (circuit breaker, timeout, retries).
+   * Merged over the gateway-level `resilience` and the built-in defaults.
+   * Resilience is active for a route only when this or the gateway-level
+   * option is set; unconfigured routes keep single-attempt behavior.
+   */
+  resilience?: Partial<ResilienceConfig>;
 }
 
 export interface AbuseConfig {
@@ -99,8 +136,22 @@ export interface GatewayOptions {
   /** Default bucket for routes without their own `rateLimit`. */
   rateLimit?: RateLimitConfig;
   abuse?: Partial<AbuseConfig>;
+  /**
+   * Default resilience policy for routes without their own `resilience`.
+   * Setting it enables the circuit breaker / timeout / retry machinery on
+   * every route; routes may override individual fields.
+   */
+  resilience?: Partial<ResilienceConfig>;
   /** Injectable clock (milliseconds). Defaults to Date.now. */
   now?: () => number;
+  /**
+   * Injectable delay used for retry backoff and timeout scheduling.
+   * Defaults to a `setTimeout` promise. Tests substitute an instant,
+   * recording sleep so timeouts and backoff are deterministic.
+   */
+  sleep?: (ms: number) => Promise<void>;
+  /** Injectable randomness in [0, 1) for retry jitter. Defaults to Math.random. */
+  random?: () => number;
   /** Called with every usage-log entry (e.g. to append JSONL to a file). */
   onUsage?: (entry: UsageLogEntry) => void;
 }
@@ -127,6 +178,18 @@ export interface KeyUsage {
   bannedRejections: number;
   /** Proxied requests whose upstream answered >= 500 or threw. */
   upstreamErrors: number;
+  /** Requests fast-failed by an open circuit breaker (upstream untouched). */
+  circuitOpenRejections: number;
+  /** Extra upstream attempts performed by the retry policy. */
+  upstreamRetries: number;
+  /** Proxied requests whose final attempt timed out. */
+  upstreamTimeouts: number;
+}
+
+/** Circuit-breaker state for one route, as exposed to operators. */
+export interface RouteCircuitSnapshot extends CircuitSnapshot {
+  route: string;
+  upstream: string;
 }
 
 export interface UsageLogEntry {
@@ -182,6 +245,11 @@ interface AbuseState {
   outcomes: { ts: number; error: boolean }[];
 }
 
+type AttemptOutcome =
+  | { kind: "response"; response: UpstreamResponse }
+  | { kind: "timeout" }
+  | { kind: "error" };
+
 const DEFAULT_RATE_LIMIT: RateLimitConfig = { capacity: 60, refillPerSecond: 10 };
 const DEFAULT_ABUSE: AbuseConfig = {
   windowMs: 60_000,
@@ -216,6 +284,52 @@ function validateRateLimit(cfg: RateLimitConfig, where: string): void {
   }
 }
 
+function resolveResilience(
+  base: Partial<ResilienceConfig> | undefined,
+  override: Partial<ResilienceConfig> | undefined,
+  where: string,
+): ResilienceConfig {
+  const cfg: ResilienceConfig = { ...DEFAULT_RESILIENCE, ...(base ?? {}), ...(override ?? {}) };
+  if (
+    typeof cfg.failureRateThreshold !== "number" ||
+    !(cfg.failureRateThreshold > 0 && cfg.failureRateThreshold <= 1)
+  ) {
+    throw new GatewayConfigError(`${where}: failureRateThreshold must be in (0, 1]`);
+  }
+  if (!Number.isInteger(cfg.minSamples) || cfg.minSamples < 1) {
+    throw new GatewayConfigError(`${where}: minSamples must be an integer >= 1`);
+  }
+  if (!isPositiveFinite(cfg.windowMs)) {
+    throw new GatewayConfigError(`${where}: windowMs must be a positive finite number`);
+  }
+  if (!isPositiveFinite(cfg.cooldownMs)) {
+    throw new GatewayConfigError(`${where}: cooldownMs must be a positive finite number`);
+  }
+  if (cfg.timeoutMs !== undefined && !isPositiveFinite(cfg.timeoutMs)) {
+    throw new GatewayConfigError(`${where}: timeoutMs must be a positive finite number`);
+  }
+  if (!Number.isInteger(cfg.maxRetries) || cfg.maxRetries < 0) {
+    throw new GatewayConfigError(`${where}: maxRetries must be an integer >= 0`);
+  }
+  if (
+    typeof cfg.retryBaseDelayMs !== "number" ||
+    !Number.isFinite(cfg.retryBaseDelayMs) ||
+    cfg.retryBaseDelayMs < 0
+  ) {
+    throw new GatewayConfigError(`${where}: retryBaseDelayMs must be a finite number >= 0`);
+  }
+  if (
+    typeof cfg.retryMaxDelayMs !== "number" ||
+    !Number.isFinite(cfg.retryMaxDelayMs) ||
+    cfg.retryMaxDelayMs < cfg.retryBaseDelayMs
+  ) {
+    throw new GatewayConfigError(
+      `${where}: retryMaxDelayMs must be a finite number >= retryBaseDelayMs`,
+    );
+  }
+  return cfg;
+}
+
 function validateAllowedPrefixes(prefixes: unknown): string[] {
   if (!Array.isArray(prefixes) || prefixes.length === 0) {
     throw new GatewayConfigError("allowedPrefixes must be a non-empty array");
@@ -237,7 +351,12 @@ export class ApiGateway {
   private readonly defaultRateLimit: RateLimitConfig;
   private readonly abuse: AbuseConfig;
   private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private readonly random: () => number;
   private readonly onUsage: ((entry: UsageLogEntry) => void) | undefined;
+  /** Resolved resilience policy per route prefix; absent = resilience off. */
+  private readonly resilienceByRoute = new Map<string, ResilienceConfig>();
+  private readonly breakers = new Map<string, CircuitBreaker>();
 
   private readonly keys = new Map<string, KeyRecord>();
   private readonly buckets = new Map<string, Bucket>();
@@ -274,6 +393,15 @@ export class ApiGateway {
       if (route.rateLimit !== undefined) {
         validateRateLimit(route.rateLimit, `route ${route.prefix} rateLimit`);
       }
+      if (route.resilience !== undefined || options.resilience !== undefined) {
+        const cfg = resolveResilience(
+          options.resilience,
+          route.resilience,
+          `route ${route.prefix} resilience`,
+        );
+        this.resilienceByRoute.set(route.prefix, cfg);
+        this.breakers.set(route.prefix, new CircuitBreaker(cfg));
+      }
     }
     this.routes = [...options.routes];
     this.upstreams = { ...options.upstreams };
@@ -309,6 +437,10 @@ export class ApiGateway {
     }
 
     this.now = options.now ?? Date.now;
+    this.sleep =
+      options.sleep ??
+      ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    this.random = options.random ?? Math.random;
     this.onUsage = options.onUsage;
   }
 
@@ -362,6 +494,9 @@ export class ApiGateway {
       forbidden: 0,
       bannedRejections: 0,
       upstreamErrors: 0,
+      circuitOpenRejections: 0,
+      upstreamRetries: 0,
+      upstreamTimeouts: 0,
     });
     return {
       id,
@@ -439,6 +574,31 @@ export class ApiGateway {
     if (this.activeBan(keyId) === undefined) return false;
     this.bans.delete(keyId);
     this.abuseStates.delete(keyId);
+    return true;
+  }
+
+  // -------------------------------------------------------------- circuits
+
+  /** Breaker state for every resilience-enabled route, in route order. */
+  circuitStates(): RouteCircuitSnapshot[] {
+    const nowMs = this.now();
+    const out: RouteCircuitSnapshot[] = [];
+    for (const route of this.routes) {
+      const breaker = this.breakers.get(route.prefix);
+      if (breaker === undefined) continue;
+      out.push({ route: route.prefix, upstream: route.upstream, ...breaker.snapshot(nowMs) });
+    }
+    return out;
+  }
+
+  /**
+   * Force one route's breaker closed with a clean window.
+   * Returns false when the route has no breaker.
+   */
+  resetCircuit(routePrefix: string): boolean {
+    const breaker = this.breakers.get(routePrefix);
+    if (breaker === undefined) return false;
+    breaker.reset();
     return true;
   }
 
@@ -544,7 +704,33 @@ export class ApiGateway {
       return bannedResponse(created, this.now());
     }
 
-    // 7. Token bucket per (key, route).
+    // 7. Circuit breaker (resilience-enabled routes only). Checked before
+    //    the token bucket so fast-fails never consume a client's tokens.
+    const resilience = this.resilienceByRoute.get(route.prefix);
+    const breaker = this.breakers.get(route.prefix);
+    let probe = false;
+    if (breaker !== undefined) {
+      const acquired = breaker.tryAcquire(this.now());
+      if (!acquired.allowed) {
+        if (usage !== undefined) usage.circuitOpenRejections += 1;
+        const snap = breaker.snapshot(this.now());
+        const retryAfterSeconds = Math.max(1, Math.ceil(snap.cooldownRemainingMs / 1000));
+        this.record(key.id, method, path, route.prefix, 503, "circuit_open");
+        return errorResponse(
+          503,
+          "CIRCUIT_OPEN",
+          `circuit breaker is open for ${route.prefix}; upstream temporarily unavailable`,
+          {
+            "retry-after": String(retryAfterSeconds),
+            "x-circuit-state": snap.state,
+            "x-gateway-route": route.prefix,
+          },
+        );
+      }
+      probe = acquired.probe;
+    }
+
+    // 8. Token bucket per (key, route).
     const limit = route.rateLimit ?? this.defaultRateLimit;
     const bucket = this.consumeToken(key.id, route.prefix, limit);
     const rateHeaders: Record<string, string> = {
@@ -553,6 +739,7 @@ export class ApiGateway {
       "x-gateway-route": route.prefix,
     };
     if (!bucket.allowed) {
+      if (probe) breaker?.releaseProbe();
       if (usage !== undefined) usage.rateLimited += 1;
       this.record(key.id, method, path, route.prefix, 429, "rate_limited");
       return errorResponse(429, "RATE_LIMITED", "rate limit exceeded", {
@@ -561,13 +748,19 @@ export class ApiGateway {
       });
     }
 
-    // 8. Proxy to the upstream.
+    // 9. Proxy to the upstream, applying the timeout/retry policy. The
+    //    breaker and the abuse heuristics judge the final outcome only;
+    //    individual retry attempts do not multiply their samples.
     const upstream = this.upstreams[route.upstream];
     const upstreamPath =
       route.prefix === "/" ? path : path.slice(route.prefix.length) || "/";
-    let upstreamResponse: UpstreamResponse;
-    try {
-      upstreamResponse = await upstream!({
+    const maxRetries = resilience?.maxRetries ?? 0;
+    const mayRetry = resilience !== undefined && isIdempotentMethod(method);
+    let attempts = 0;
+    let outcome: AttemptOutcome = { kind: "error" };
+    for (;;) {
+      attempts += 1;
+      outcome = await this.runAttempt(upstream!, resilience, {
         method,
         path,
         upstreamPath,
@@ -576,29 +769,99 @@ export class ApiGateway {
         body,
         keyId: key.id,
       });
-    } catch {
+      const failed = outcome.kind !== "response" || outcome.response.status >= 500;
+      if (!failed || !mayRetry || attempts > maxRetries) break;
+      if (usage !== undefined) usage.upstreamRetries += 1;
+      await this.sleep(retryDelayMs(resilience, attempts - 1, this.random));
+    }
+
+    // Computed after the outcome is recorded, so the header reflects the
+    // state this very response may have just changed (e.g. tripped open).
+    const circuitHeadersNow = (): Record<string, string> =>
+      breaker === undefined
+        ? {}
+        : {
+            "x-circuit-state": breaker.snapshot(this.now()).state,
+            "x-gateway-attempts": String(attempts),
+          };
+
+    if (outcome.kind === "timeout") {
+      if (usage !== undefined) {
+        usage.proxied += 1;
+        usage.upstreamErrors += 1;
+        usage.upstreamTimeouts += 1;
+      }
+      breaker?.recordOutcome(this.now(), true, probe);
+      this.recordOutcome(key.id, true);
+      this.record(key.id, method, path, route.prefix, 504, "upstream_timeout");
+      return errorResponse(504, "UPSTREAM_TIMEOUT", "upstream request timed out", {
+        ...rateHeaders,
+        ...circuitHeadersNow(),
+      });
+    }
+    if (outcome.kind === "error") {
       if (usage !== undefined) {
         usage.proxied += 1;
         usage.upstreamErrors += 1;
       }
+      breaker?.recordOutcome(this.now(), true, probe);
       this.recordOutcome(key.id, true);
       this.record(key.id, method, path, route.prefix, 502, "upstream_error");
-      return errorResponse(502, "UPSTREAM_ERROR", "upstream request failed", rateHeaders);
+      return errorResponse(502, "UPSTREAM_ERROR", "upstream request failed", {
+        ...rateHeaders,
+        ...circuitHeadersNow(),
+      });
     }
 
+    const upstreamResponse = outcome.response;
     const status = upstreamResponse.status;
     const isError = status >= 500;
     if (usage !== undefined) {
       usage.proxied += 1;
       if (isError) usage.upstreamErrors += 1;
     }
+    breaker?.recordOutcome(this.now(), isError, probe);
     this.recordOutcome(key.id, isError);
     this.record(key.id, method, path, route.prefix, status, "proxied");
     return {
       status,
-      headers: { ...(upstreamResponse.headers ?? {}), ...rateHeaders },
+      headers: { ...(upstreamResponse.headers ?? {}), ...rateHeaders, ...circuitHeadersNow() },
       body: upstreamResponse.body ?? "",
     };
+  }
+
+  /**
+   * One upstream attempt. With a `timeoutMs` policy the attempt races the
+   * injectable sleep; on timeout the attempt's AbortSignal fires so a
+   * cooperative handler stops work, and a late upstream settlement is
+   * ignored (its rejection is swallowed to avoid unhandled rejections).
+   */
+  private async runAttempt(
+    upstream: UpstreamHandler,
+    resilience: ResilienceConfig | undefined,
+    req: Omit<UpstreamRequest, "signal">,
+  ): Promise<AttemptOutcome> {
+    const controller = new AbortController();
+    let upstreamSettled = false;
+    const settled: Promise<AttemptOutcome> = (async (): Promise<AttemptOutcome> => {
+      try {
+        return { kind: "response", response: await upstream({ ...req, signal: controller.signal }) };
+      } catch {
+        return { kind: "error" };
+      } finally {
+        upstreamSettled = true;
+      }
+    })();
+    if (resilience?.timeoutMs === undefined) return settled;
+    const timedOut: Promise<AttemptOutcome> = this.sleep(resilience.timeoutMs).then(() => {
+      // The timer may fire after the upstream already won the race; only
+      // abort a still-pending attempt.
+      if (!upstreamSettled) controller.abort();
+      return { kind: "timeout" };
+    });
+    const winner = await Promise.race([settled, timedOut]);
+    if (winner.kind === "timeout") void settled.catch(() => undefined);
+    return winner;
   }
 
   // -------------------------------------------------------------- internals
@@ -745,6 +1008,9 @@ export class ApiGateway {
         return errorResponse(404, "NOT_FOUND", `unknown key id: ${segments[2]}`);
       }
       return jsonResponse(200, usage);
+    }
+    if (segments.length === 2 && segments[1] === "circuits" && method === "GET") {
+      return jsonResponse(200, { circuits: this.circuitStates() });
     }
     if (segments.length === 2 && segments[1] === "bans" && method === "GET") {
       return jsonResponse(200, { bans: this.listBans() });
