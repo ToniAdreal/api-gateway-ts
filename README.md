@@ -1,8 +1,8 @@
 # api-gateway-ts
 
-A zero-runtime-dependency API gateway in TypeScript (Node ≥ 20): a route-table reverse-proxy core with hashed API-key auth, per-key+route token-bucket rate limiting, usage metering with a JSONL log, abuse detection that temporarily bans misbehaving keys, and opt-in per-route upstream resilience (circuit breaker, timeouts, bounded retries).
+A zero-runtime-dependency API gateway in TypeScript (Node ≥ 20): a route-table reverse-proxy core with hashed API-key auth, per-key+route token-bucket rate limiting, usage metering with a JSONL log, abuse detection that temporarily bans misbehaving keys, opt-in per-route upstream resilience (circuit breaker, timeouts, bounded retries), and per-route JSON request schemas that are both enforced before forwarding and emitted into a generated OpenAPI 3.1 document.
 
-Built to be read as much as run: every decision path is pinned by tests (50 tests, all passing), the clock, sleep, and jitter randomness are injectable so rate-limit, ban, breaker, and backoff math are all tested deterministically, and the HTTP layer is a thin `node:http` adapter over the same core.
+Built to be read as much as run: every decision path is pinned by tests (72 tests, all passing), the clock, sleep, and jitter randomness are injectable so rate-limit, ban, breaker, and backoff math are all tested deterministically, and the HTTP layer is a thin `node:http` adapter over the same core.
 
 ## Quickstart
 
@@ -20,14 +20,15 @@ flowchart LR
   C[Client] -->|"x-api-key"| G[ApiGateway.handle]
   G --> A{Auth: hashed key<br/>+ route permission}
   A --> B{Ban check}
-  B --> CB{Circuit breaker<br/>per route}
+  B --> S{Request schema<br/>per route}
+  S --> CB{Circuit breaker<br/>per route}
   CB --> R{Token bucket<br/>per key + route}
   R --> U[Upstream handler<br/>timeout + retries]
   G --> M[(Usage counters<br/>+ JSONL log)]
   AD[Admin] -->|"x-admin-key"| G
 ```
 
-Every request walks the same decision chain, in this order: **authenticate → ban check → route match → method allowlist → route permission → burst heuristic → circuit breaker → token bucket → upstream (with timeout/retries)**. Each step either rejects with a named error code or passes the request along, and every decision is written to the usage log. The breaker sits before the token bucket so fast-fails never consume a client's tokens.
+Every request walks the same decision chain, in this order: **authenticate → ban check → route match → method allowlist → route permission → request-schema validation → burst heuristic → circuit breaker → token bucket → upstream (with timeout/retries)**. Each step either rejects with a named error code or passes the request along, and every decision is written to the usage log. The breaker sits before the token bucket so fast-fails never consume a client's tokens, and schema validation sits before both so a malformed body never consumes a token, a half-open probe slot, or an upstream call.
 
 ## Routing
 
@@ -64,6 +65,72 @@ A token bucket per (key, route) pair: `capacity` is the burst size, `refillPerSe
 
 Worked example (capacity 3, refill 1/s): three requests pass, the fourth is `429` with `Retry-After: 1`; after 500 ms the bucket holds half a token and still rejects; at 1000 ms a full token has accrued and the next request passes. `npm run demo` prints exactly this sequence.
 
+## Request schemas and OpenAPI
+
+A route may declare a `requestSchema` — a JSON Schema subset written inline in the route table. Every request body on that route is parsed as JSON and validated before forwarding; a violation returns `422 SCHEMA_VIOLATION` with one entry per offending field (JSON path, keyword, message), the upstream is never called, and no rate-limit token is spent:
+
+```ts
+{
+  prefix: "/orders",
+  upstream: "orders",
+  methods: ["POST"],
+  summary: "Create an order",
+  responses: { "201": "Order created." },
+  requestSchema: {
+    type: "object",
+    required: ["customerId", "total"],
+    additionalProperties: false,
+    properties: {
+      customerId: { type: "string", pattern: "^cust_" },
+      total: { type: "number", minimum: 0 },
+    },
+  },
+}
+```
+
+```bash
+curl -H "x-api-key: gwk_..." -d '{"customerId":"bob","total":-5}' http://localhost:8787/orders
+# 422 {"error":{"code":"SCHEMA_VIOLATION","message":"request body failed schema validation",
+#   "violations":[{"path":"$.customerId","keyword":"pattern",...},{"path":"$.total","keyword":"minimum",...}]}}
+```
+
+The supported subset is `type` (single or union), `enum`, `properties`, `required`, `additionalProperties` (boolean or schema), `items`, `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`/`multipleOf`, `minLength`/`maxLength`/`pattern`, `minItems`/`maxItems`, `minProperties`/`maxProperties`, plus the annotations `title`, `description`, `format`, and `examples`. This is deliberately not the full JSON Schema draft 2020-12: composition keywords (`allOf`/`anyOf`/`oneOf`/`$ref`) are not supported, `format` is annotation-only (published for SDK generators, never enforced), and unknown keywords fail closed at gateway construction so a typo cannot silently weaken enforcement. A body that is not valid JSON is itself a violation (keyword `json`), so configure schemas on body-carrying routes. Schema rejections are counted per key as `schemaViolations` and logged with outcome `schema_violation`. Routes are deep-cloned at construction: mutating a schema object afterwards changes neither enforcement nor the spec.
+
+The same route table generates the OpenAPI 3.1 document, served at `GET /openapi.json` (no API key; disable with `openApi: { enabled: false }` where the route table itself is sensitive, and set `openApi: { title, version, description }` for the `info` block) or produced in-process via `gateway.openApiDocument()` / the exported `generateOpenApi(routes, info)`. Because gateway routes are prefixes, each route yields two path items — the prefix itself (`/orders`) and its sub-path form (`/orders/{path}`, with a `path` parameter) — carrying the same operations. The `requestBody` schema of every operation is the route's `requestSchema` verbatim, so the published contract is exactly what the gateway enforces: change the schema and spec and validation move together (a test pins this). Gateway error responses are derived from each route's own configuration: `405` appears only with a method allowlist, `422` only with a schema, `503`/`504` only with resilience (and a timeout). Authentication is declared once as the `ApiKeyAuth` security scheme (`x-api-key` header) and applied to every operation; admin endpoints are operator surface and are not part of the document. A fragment of the document generated for the route above (real output, trimmed):
+
+```json
+{
+  "post": {
+    "operationId": "post_orders",
+    "summary": "Create an order",
+    "responses": {
+      "201": { "description": "Order created." },
+      "422": {
+        "description": "Request body failed schema validation (SCHEMA_VIOLATION); the upstream is never called.",
+        "content": { "application/json": { "schema": { "$ref": "#/components/schemas/GatewaySchemaError" } } }
+      }
+    },
+    "security": [{ "ApiKeyAuth": [] }],
+    "requestBody": {
+      "required": true,
+      "content": {
+        "application/json": {
+          "schema": {
+            "type": "object",
+            "required": ["customerId", "total"],
+            "additionalProperties": false,
+            "properties": {
+              "customerId": { "type": "string", "pattern": "^cust_" },
+              "total": { "type": "number", "minimum": 0 }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+```
+
 ## Upstream resilience: circuit breaker, timeout, retries
 
 Opt-in per route (or gateway-wide via `resilience` in `GatewayOptions`); routes without it keep single-attempt behavior. A route's policy merges over the gateway policy and the defaults (`failureRateThreshold: 0.5`, `minSamples: 10`, `windowMs: 60000`, `cooldownMs: 30000`, `maxRetries: 0`, `retryBaseDelayMs: 100`, `retryMaxDelayMs: 2000`, no timeout unless `timeoutMs` is set):
@@ -92,7 +159,7 @@ Breaker state is operator-visible: `gateway.circuitStates()` / `GET /admin/circu
 
 ## Usage metering
 
-Per-key counters track every attributed decision — `totalRequests`, `proxied`, `rateLimited`, `forbidden`, `bannedRejections`, `upstreamErrors`, plus the resilience counters `circuitOpenRejections`, `upstreamRetries`, `upstreamTimeouts` — and each decision appends one JSONL entry (`ts`, `keyId`, `method`, `path`, `route`, `status`, `outcome`). Unauthenticated rejections are logged with `keyId: null` and attributed to nobody.
+Per-key counters track every attributed decision — `totalRequests`, `proxied`, `rateLimited`, `forbidden`, `bannedRejections`, `upstreamErrors`, plus the resilience counters `circuitOpenRejections`, `upstreamRetries`, `upstreamTimeouts` and the contract counter `schemaViolations` — and each decision appends one JSONL entry (`ts`, `keyId`, `method`, `path`, `route`, `status`, `outcome`). Unauthenticated rejections are logged with `keyId: null` and attributed to nobody.
 
 ```bash
 curl -H "x-admin-key: $GATEWAY_ADMIN_KEY" http://localhost:8787/admin/usage
@@ -128,7 +195,7 @@ Enabled only when `adminKey` is configured (otherwise `/admin/*` is `404 ADMIN_D
 | `GET /admin/bans` / `DELETE /admin/bans/:keyId` | List active bans / lift one |
 | `GET /admin/circuits` | Circuit-breaker state per resilience-enabled route |
 
-Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `FORBIDDEN_ROUTE`, `KEY_BANNED`, `RATE_LIMITED`, `CIRCUIT_OPEN`, `NO_ROUTE`, `METHOD_NOT_ALLOWED`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `INVALID_JSON`, `VALIDATION`, `KEY_EXISTS`, `NOT_FOUND`, `ADMIN_DISABLED`. An upstream that throws becomes `502 UPSTREAM_ERROR` without leaking the internal error detail; a timed-out attempt becomes `504 UPSTREAM_TIMEOUT`.
+Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `FORBIDDEN_ROUTE`, `KEY_BANNED`, `RATE_LIMITED`, `CIRCUIT_OPEN`, `NO_ROUTE`, `METHOD_NOT_ALLOWED`, `SCHEMA_VIOLATION`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `INVALID_JSON`, `VALIDATION`, `KEY_EXISTS`, `NOT_FOUND`, `ADMIN_DISABLED`. An upstream that throws becomes `502 UPSTREAM_ERROR` without leaking the internal error detail; a timed-out attempt becomes `504 UPSTREAM_TIMEOUT`.
 
 ## Honest boundaries
 
@@ -136,7 +203,8 @@ Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `FORBIDDEN
 - **Retries assume idempotency is honest.** The gateway retries only methods that are idempotent by HTTP semantics; an upstream whose `PUT` or `DELETE` is not actually idempotent can still be replayed. Retries also do not re-check bans or rate limits between attempts.
 - **Upstreams are injected handlers**, not real network proxies. The core is transport-agnostic by design (the `node:http` adapter is ~40 lines); wiring real HTTP upstreams means writing a handler that forwards with `fetch`.
 - **Demo-grade auth shape.** Hashed keys and constant-time comparison are real, but there is no TLS, no key-rotation workflow, and no per-key scoping beyond route prefixes. See [SECURITY.md](SECURITY.md).
-- **Burst counting is per authorized attempt**, including rate-limited ones — that is deliberate, so a key hammering past its bucket still trips the burst heuristic.
+- **Burst counting is per authorized attempt**, including rate-limited ones — that is deliberate, so a key hammering past its bucket still trips the burst heuristic. Schema rejections are the one exception: they are decided before the burst step, so malformed-body spam is cheap to reject but does not feed the burst heuristic.
+- **The schema subset is not full JSON Schema, and the spec endpoint is public by default.** Composition keywords and `$ref` are unsupported and fail closed at construction; `format` is never enforced. `GET /openapi.json` needs no key and discloses the route table and request contracts — disable it (`openApi: { enabled: false }`) for private deployments. The generated document describes gateway behavior and declared upstream responses; it cannot verify that an upstream actually honors its declared `201`.
 
 ## License
 

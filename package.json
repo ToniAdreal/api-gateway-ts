@@ -1,7 +1,7 @@
 {
   "name": "@toniadreal/api-gateway-ts",
-  "version": "0.2.0",
-  "description": "Zero-dependency TypeScript API gateway: hashed API-key auth, per-key+route token-bucket rate limiting, usage metering, abuse bans, and per-route circuit breakers with timeouts and bounded retries",
+  "version": "0.3.0",
+  "description": "Zero-dependency TypeScript API gateway: hashed API-key auth, per-key+route token-bucket rate limiting, usage metering, abuse bans, per-route circuit breakers with timeouts and bounded retries, and per-route JSON request schemas enforced before forwarding and emitted into a generated OpenAPI 3.1 document",
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -37,7 +37,11 @@
     "typescript",
     "nodejs",
     "developer-platform",
-    "zero-dependency"
+    "zero-dependency",
+    "openapi",
+    "json-schema",
+    "schema-validation",
+    "api-design"
   ],
   "license": "MIT",
   "repository": {

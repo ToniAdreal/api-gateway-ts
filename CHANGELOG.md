@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Per-route request contracts: `RouteConfig.requestSchema` (a fail-closed JSON Schema subset — types, enum, properties/required/additionalProperties, items, numeric and length bounds, pattern) is validated before forwarding. Violations return `422 SCHEMA_VIOLATION` with per-field `{path, keyword, message}` entries and never reach the upstream, the breaker, or the token bucket; non-JSON bodies are violations too. Unknown schema keywords and malformed bounds are construction-time `GatewayConfigError`s.
+- OpenAPI 3.1 generation from the same route table: `generateOpenApi(routes, info)` / `gateway.openApiDocument()` / `GET /openapi.json` (disable with `openApi: { enabled: false }`). Each prefix route yields prefix and `{path}` path items; the `requestBody` schema is the enforced `requestSchema` verbatim, and gateway error responses (405/422/503/504) are derived from route configuration. `ApiKeyAuth` (`x-api-key`) is declared as the security scheme.
+- Routes are deep-cloned at construction, so mutating a schema afterwards changes neither enforcement nor the generated spec.
+- Metering gains `schemaViolations`; schema rejections log outcome `schema_violation`, spec fetches log `openapi`.
+- 22 new tests (72 total); demo extended with a schema-guarded `/orders` route and the generated spec.
+
 ## 0.2.0
 
 - Upstream resilience (opt-in per route or gateway-wide): per-route circuit breaker (failure-rate window opens it, cooldown admits a single half-open probe, probe outcome closes or re-opens), per-attempt timeouts that abort the upstream's `AbortSignal` and return `504 UPSTREAM_TIMEOUT`, and bounded exponential-backoff retries for idempotent methods only.

@@ -25,6 +25,22 @@ async function main(): Promise<void> {
         upstream: "retry",
         resilience: { maxRetries: 2, retryBaseDelayMs: 100 },
       },
+      {
+        prefix: "/orders",
+        upstream: "echo",
+        methods: ["POST"],
+        summary: "Create an order",
+        responses: { "200": "Order accepted by the echo upstream." },
+        requestSchema: {
+          type: "object",
+          required: ["customerId", "total"],
+          additionalProperties: false,
+          properties: {
+            customerId: { type: "string", pattern: "^cust_" },
+            total: { type: "number", minimum: 0 },
+          },
+        },
+      },
     ],
     upstreams: {
       echo: (req) => ({
@@ -110,6 +126,29 @@ async function main(): Promise<void> {
 
   console.log("== retry: /retry answers 500 then 200 (idempotent GET, maxRetries 2) ==");
   await call("key-b   ", "/retry/data", keyB.apiKey);
+
+  console.log("== request schema: /orders validates before forwarding ==");
+  const postOrder = async (label: string, body: string): Promise<void> => {
+    const res = await gateway.handle({
+      method: "POST",
+      path: "/orders",
+      headers: { "x-api-key": keyB.apiKey },
+      body,
+    });
+    console.log(`${label} POST /orders -> ${res.status} ${res.body}`);
+  };
+  await postOrder("key-b   ", JSON.stringify({ customerId: "cust_42", total: 19.99 }));
+  await postOrder("key-b   ", JSON.stringify({ customerId: "bob", total: -5, coupon: "X" }));
+
+  console.log("== openapi: generated from the same route table ==");
+  const spec = await gateway.handle({ method: "GET", path: "/openapi.json" });
+  const specDoc = JSON.parse(spec.body) as {
+    openapi: string;
+    paths: Record<string, unknown>;
+  };
+  console.log(
+    `GET /openapi.json -> ${spec.status} openapi=${specDoc.openapi} paths=${Object.keys(specDoc.paths).join(", ")}`,
+  );
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({

@@ -303,6 +303,7 @@ test("usage counters are exact across outcomes", async () => {
     circuitOpenRejections: 0,
     upstreamRetries: 0,
     upstreamTimeouts: 0,
+    schemaViolations: 0,
   });
 });
 

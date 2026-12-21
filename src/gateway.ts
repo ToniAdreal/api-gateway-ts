@@ -1,5 +1,15 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
+  assertValidJsonSchema,
+  generateOpenApi,
+  SchemaConfigError,
+  validateAgainstSchema,
+  type JsonSchema,
+  type OpenApiDocument,
+  type OpenApiInfo,
+  type SchemaViolation,
+} from "./openapi.js";
+import {
   CircuitBreaker,
   DEFAULT_RESILIENCE,
   isIdempotentMethod,
@@ -7,6 +17,19 @@ import {
   type CircuitSnapshot,
   type ResilienceConfig,
 } from "./resilience.js";
+
+export {
+  assertValidJsonSchema,
+  generateOpenApi,
+  SchemaConfigError,
+  validateAgainstSchema,
+  type JsonSchema,
+  type JsonSchemaType,
+  type OpenApiDocument,
+  type OpenApiInfo,
+  type OpenApiRoute,
+  type SchemaViolation,
+} from "./openapi.js";
 
 export {
   CircuitBreaker,
@@ -40,6 +63,12 @@ export {
  *    exponential backoff for idempotent methods only. Clock, sleep, and
  *    jitter randomness are all injectable, so the whole state machine is
  *    tested deterministically. See `resilience.ts`.
+ * 6. Request contracts — a route may declare a `requestSchema` (a JSON
+ *    Schema subset). Bodies are validated before forwarding and rejected
+ *    with `422 SCHEMA_VIOLATION` naming the offending field paths; the
+ *    same declaration is emitted into the generated OpenAPI 3.1 document
+ *    (`GET /openapi.json`), so the published spec cannot drift from
+ *    enforcement. See `openapi.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -110,6 +139,24 @@ export interface RouteConfig {
    * option is set; unconfigured routes keep single-attempt behavior.
    */
   resilience?: Partial<ResilienceConfig>;
+  /**
+   * Optional JSON request-body contract (the subset in `openapi.ts`).
+   * Every request on this route is validated against it before
+   * forwarding; violations get `422 SCHEMA_VIOLATION` with field paths
+   * and the upstream is never called. The same schema is emitted as the
+   * operation's `requestBody` in the generated OpenAPI document.
+   * Configure it on body-carrying routes: an empty or non-JSON body
+   * fails validation.
+   */
+  requestSchema?: JsonSchema;
+  /** OpenAPI operation summary. Defaults to a generated per-method line. */
+  summary?: string;
+  /** OpenAPI operation description. */
+  description?: string;
+  /** OpenAPI operation tags. */
+  tags?: string[];
+  /** Upstream responses to document in OpenAPI, status code -> description. */
+  responses?: Record<string, string>;
 }
 
 export interface AbuseConfig {
@@ -142,6 +189,14 @@ export interface GatewayOptions {
    * every route; routes may override individual fields.
    */
   resilience?: Partial<ResilienceConfig>;
+  /**
+   * OpenAPI document served at `GET /openapi.json`. Enabled by default;
+   * the document is generated from the route table (including every
+   * `requestSchema`) and needs no API key, so disable it where the
+   * route table itself is sensitive. `title`/`version`/`description`
+   * fill the document's `info` block.
+   */
+  openApi?: { enabled?: boolean } & Partial<OpenApiInfo>;
   /** Injectable clock (milliseconds). Defaults to Date.now. */
   now?: () => number;
   /**
@@ -184,6 +239,8 @@ export interface KeyUsage {
   upstreamRetries: number;
   /** Proxied requests whose final attempt timed out. */
   upstreamTimeouts: number;
+  /** Requests rejected by a route `requestSchema` before forwarding. */
+  schemaViolations: number;
 }
 
 /** Circuit-breaker state for one route, as exposed to operators. */
@@ -354,6 +411,8 @@ export class ApiGateway {
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly random: () => number;
   private readonly onUsage: ((entry: UsageLogEntry) => void) | undefined;
+  private readonly openApiEnabled: boolean;
+  private readonly openApiInfo: OpenApiInfo;
   /** Resolved resilience policy per route prefix; absent = resilience off. */
   private readonly resilienceByRoute = new Map<string, ResilienceConfig>();
   private readonly breakers = new Map<string, CircuitBreaker>();
@@ -393,6 +452,23 @@ export class ApiGateway {
       if (route.rateLimit !== undefined) {
         validateRateLimit(route.rateLimit, `route ${route.prefix} rateLimit`);
       }
+      if (route.requestSchema !== undefined) {
+        try {
+          assertValidJsonSchema(route.requestSchema, `route ${route.prefix} requestSchema`);
+        } catch (err) {
+          if (err instanceof SchemaConfigError) throw new GatewayConfigError(err.message);
+          throw err;
+        }
+      }
+      if (route.responses !== undefined) {
+        for (const [status, description] of Object.entries(route.responses)) {
+          if (!/^[1-5]\d\d$/.test(status) || typeof description !== "string") {
+            throw new GatewayConfigError(
+              `route ${route.prefix} responses: "${status}" must map an HTTP status code to a description string`,
+            );
+          }
+        }
+      }
       if (route.resilience !== undefined || options.resilience !== undefined) {
         const cfg = resolveResilience(
           options.resilience,
@@ -403,8 +479,33 @@ export class ApiGateway {
         this.breakers.set(route.prefix, new CircuitBreaker(cfg));
       }
     }
-    this.routes = [...options.routes];
+    // Deep-clone route declarations so later caller-side mutation of a
+    // schema (or methods/tags/responses) cannot change enforcement or
+    // the generated spec behind the gateway's back.
+    this.routes = options.routes.map((route) => ({
+      ...route,
+      ...(route.methods !== undefined ? { methods: [...route.methods] } : {}),
+      ...(route.rateLimit !== undefined ? { rateLimit: { ...route.rateLimit } } : {}),
+      ...(route.resilience !== undefined ? { resilience: { ...route.resilience } } : {}),
+      ...(route.requestSchema !== undefined
+        ? { requestSchema: structuredClone(route.requestSchema) }
+        : {}),
+      ...(route.tags !== undefined ? { tags: [...route.tags] } : {}),
+      ...(route.responses !== undefined ? { responses: { ...route.responses } } : {}),
+    }));
     this.upstreams = { ...options.upstreams };
+
+    this.openApiEnabled = options.openApi?.enabled ?? true;
+    this.openApiInfo = {
+      title: options.openApi?.title ?? "API Gateway",
+      version: options.openApi?.version ?? "1.0.0",
+      ...(options.openApi?.description !== undefined
+        ? { description: options.openApi.description }
+        : {}),
+    };
+    if (this.openApiInfo.title.length === 0 || this.openApiInfo.version.length === 0) {
+      throw new GatewayConfigError("openApi title and version must be non-empty strings");
+    }
 
     if (options.adminKey !== undefined) {
       if (typeof options.adminKey !== "string" || options.adminKey.length === 0) {
@@ -497,6 +598,7 @@ export class ApiGateway {
       circuitOpenRejections: 0,
       upstreamRetries: 0,
       upstreamTimeouts: 0,
+      schemaViolations: 0,
     });
     return {
       id,
@@ -602,6 +704,26 @@ export class ApiGateway {
     return true;
   }
 
+  // -------------------------------------------------------------- openapi
+
+  /**
+   * The OpenAPI 3.1 document generated from this gateway's route table.
+   * The `requestBody` schema of each operation is the route's
+   * `requestSchema` verbatim — the same declaration `handle()` enforces
+   * before forwarding. Also served at `GET /openapi.json` unless
+   * disabled via `openApi: { enabled: false }`.
+   */
+  openApiDocument(): OpenApiDocument {
+    // generateOpenApi keys 503/504 off the route's resilience presence;
+    // hand it the resolved policy so gateway-level resilience (which
+    // enables breakers on every route) is reflected too.
+    const routes = this.routes.map((route) => {
+      const resilience = this.resilienceByRoute.get(route.prefix);
+      return resilience === undefined ? route : { ...route, resilience };
+    });
+    return generateOpenApi(routes, this.openApiInfo);
+  }
+
   private activeBan(keyId: string): Ban | undefined {
     const ban = this.bans.get(keyId);
     if (ban === undefined) return undefined;
@@ -637,6 +759,13 @@ export class ApiGateway {
 
     if (path === "/admin" || path.startsWith("/admin/")) {
       return this.handleAdmin(method, path, headers, body);
+    }
+
+    // The generated OpenAPI document is public documentation surface:
+    // no API key, no metering attribution, one usage-log entry.
+    if (this.openApiEnabled && method === "GET" && path === "/openapi.json") {
+      this.record(null, method, path, null, 200, "openapi");
+      return jsonResponse(200, this.openApiDocument());
     }
 
     // 1. Authenticate. Unknown, missing, and revoked keys are indistinguishable.
@@ -689,7 +818,29 @@ export class ApiGateway {
       );
     }
 
-    // 6. Burst heuristic: count this authorized attempt, then judge.
+    // 6. Request-schema contract. Validated before the burst heuristic,
+    //    breaker, and token bucket so a malformed body never consumes a
+    //    token, a half-open probe slot, or an upstream call.
+    if (route.requestSchema !== undefined) {
+      const violations = validateRequestBody(body, route.requestSchema);
+      if (violations.length > 0) {
+        if (usage !== undefined) usage.schemaViolations += 1;
+        this.record(key.id, method, path, route.prefix, 422, "schema_violation");
+        return {
+          status: 422,
+          headers: { "content-type": "application/json", "x-gateway-route": route.prefix },
+          body: JSON.stringify({
+            error: {
+              code: "SCHEMA_VIOLATION",
+              message: "request body failed schema validation",
+              violations,
+            },
+          }),
+        };
+      }
+    }
+
+    // 7. Burst heuristic: count this authorized attempt, then judge.
     const state = this.abuseState(key.id);
     this.pruneAbuse(state);
     state.attempts.push(this.now());
@@ -704,7 +855,7 @@ export class ApiGateway {
       return bannedResponse(created, this.now());
     }
 
-    // 7. Circuit breaker (resilience-enabled routes only). Checked before
+    // 8. Circuit breaker (resilience-enabled routes only). Checked before
     //    the token bucket so fast-fails never consume a client's tokens.
     const resilience = this.resilienceByRoute.get(route.prefix);
     const breaker = this.breakers.get(route.prefix);
@@ -730,7 +881,7 @@ export class ApiGateway {
       probe = acquired.probe;
     }
 
-    // 8. Token bucket per (key, route).
+    // 9. Token bucket per (key, route).
     const limit = route.rateLimit ?? this.defaultRateLimit;
     const bucket = this.consumeToken(key.id, route.prefix, limit);
     const rateHeaders: Record<string, string> = {
@@ -748,7 +899,7 @@ export class ApiGateway {
       });
     }
 
-    // 9. Proxy to the upstream, applying the timeout/retry policy. The
+    // 10. Proxy to the upstream, applying the timeout/retry policy. The
     //    breaker and the abuse heuristics judge the final outcome only;
     //    individual retry attempts do not multiply their samples.
     const upstream = this.upstreams[route.upstream];
@@ -1072,6 +1223,23 @@ export class ApiGateway {
       throw err;
     }
   }
+}
+
+/**
+ * Parse and validate a request body against a route schema. A body
+ * that is not valid JSON is itself a violation (keyword "json"), so a
+ * schema route never forwards unparseable input.
+ */
+function validateRequestBody(body: string, schema: JsonSchema): SchemaViolation[] {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return [
+      { path: "$", keyword: "json", message: "request body is not valid JSON" },
+    ];
+  }
+  return validateAgainstSchema(parsed, schema);
 }
 
 function normalizeHeaders(
