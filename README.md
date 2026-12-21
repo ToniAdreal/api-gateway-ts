@@ -2,7 +2,7 @@
 
 A zero-runtime-dependency API gateway in TypeScript (Node ≥ 20): a route-table reverse-proxy core with hashed API-key auth, per-key+route token-bucket rate limiting, usage metering with a JSONL log, abuse detection that temporarily bans misbehaving keys, opt-in per-route upstream resilience (circuit breaker, timeouts, bounded retries), and per-route JSON request schemas that are both enforced before forwarding and emitted into a generated OpenAPI 3.1 document.
 
-Built to be read as much as run: every decision path is pinned by tests (72 tests, all passing), the clock, sleep, and jitter randomness are injectable so rate-limit, ban, breaker, and backoff math are all tested deterministically, and the HTTP layer is a thin `node:http` adapter over the same core.
+Built to be read as much as run: every decision path is pinned by tests (91 tests, all passing), the clock, sleep, and jitter randomness are injectable so rate-limit, ban, breaker, and backoff math are all tested deterministically, and the HTTP layer is a thin `node:http` adapter over the same core.
 
 ## Quickstart
 
@@ -28,7 +28,7 @@ flowchart LR
   AD[Admin] -->|"x-admin-key"| G
 ```
 
-Every request walks the same decision chain, in this order: **authenticate → ban check → route match → method allowlist → route permission → request-schema validation → burst heuristic → circuit breaker → token bucket → upstream (with timeout/retries)**. Each step either rejects with a named error code or passes the request along, and every decision is written to the usage log. The breaker sits before the token bucket so fast-fails never consume a client's tokens, and schema validation sits before both so a malformed body never consumes a token, a half-open probe slot, or an upstream call.
+Every request walks the same decision chain, in this order: **authenticate → ban check → route match → method allowlist → route permission → idempotency-key dedupe → request-schema validation → burst heuristic → circuit breaker → token bucket → upstream (with timeout/retries)**. Each step either rejects with a named error code or passes the request along, and every decision is written to the usage log. The breaker sits before the token bucket so fast-fails never consume a client's tokens, schema validation sits before both so a malformed body never consumes a token, a half-open probe slot, or an upstream call, and dedupe sits before all three so a replayed response consumes nothing at all.
 
 ## Routing
 
@@ -131,6 +131,31 @@ The same route table generates the OpenAPI 3.1 document, served at `GET /openapi
 }
 ```
 
+## Idempotency-Key dedupe: safe POST retries
+
+The gateway's own retries only cover idempotent methods, but clients retry too — and a client that timed out on a `POST /payments/charge` cannot tell whether the charge landed. Routes that opt in with `idempotency` accept an `Idempotency-Key` header that makes that retry safe:
+
+```ts
+{ prefix: "/payments", upstream: "pay", methods: ["POST"], idempotency: { ttlMs: 86_400_000 } }
+```
+
+- The first request with a key executes; its response (status, headers, body) is stored under the key, scoped per API key + route. The response carries `idempotent-replay: false`.
+- A retry with the same key and the same request fingerprint (method + path + exact body bytes, SHA-256) replays the stored response with `idempotent-replay: true` — no upstream call, no rate-limit token, no breaker sample.
+- The same key with a *different* fingerprint is `422 IDEMPOTENCY_KEY_REUSED`: the key was recycled for a different operation, and silently replaying the first operation's result would be a lie.
+- A duplicate arriving while the first attempt is still executing is `409 IDEMPOTENCY_IN_PROGRESS` with `Retry-After: 1`; the client retries and then replays the completed response.
+- Only upstream answers below 500 are stored. A 5xx, timeout, upstream throw, or a gateway-side rejection (schema, rate limit, open circuit, ban) releases the key, so the legitimate retry can still execute — storing a failure would replay the failure forever.
+- Entries expire after `ttlMs` (default 24h; at the exact expiry instant the key is already reusable) and the store is bounded by `maxEntries` (default 1000): expired entries are pruned first, then the oldest completed ones evicted; in-flight entries are never evicted. `gateway.idempotencyStats()` and `GET /admin/idempotency` report entries, replays, conflicts, expirations, and evictions.
+- Requests without the header are never deduped, and malformed keys (empty, over 255 chars) are `400 INVALID_IDEMPOTENCY_KEY`. Enabled routes declare the header parameter and the 409/422 responses in the generated OpenAPI document.
+
+Retry timeline, as the demo runs it:
+
+```
+POST /orders  Idempotency-Key: order-7   -> 200 replay=false   (executed)
+   ... client times out, retries ...
+POST /orders  Idempotency-Key: order-7   -> 200 replay=true    (stored response, upstream untouched)
+POST /orders  Idempotency-Key: order-7, total changed -> 422 IDEMPOTENCY_KEY_REUSED
+```
+
 ## Upstream resilience: circuit breaker, timeout, retries
 
 Opt-in per route (or gateway-wide via `resilience` in `GatewayOptions`); routes without it keep single-attempt behavior. A route's policy merges over the gateway policy and the defaults (`failureRateThreshold: 0.5`, `minSamples: 10`, `windowMs: 60000`, `cooldownMs: 30000`, `maxRetries: 0`, `retryBaseDelayMs: 100`, `retryMaxDelayMs: 2000`, no timeout unless `timeoutMs` is set):
@@ -194,12 +219,14 @@ Enabled only when `adminKey` is configured (otherwise `/admin/*` is `404 ADMIN_D
 | `GET /admin/usage` / `GET /admin/usage/:keyId` | Per-key counters |
 | `GET /admin/bans` / `DELETE /admin/bans/:keyId` | List active bans / lift one |
 | `GET /admin/circuits` | Circuit-breaker state per resilience-enabled route |
+| `GET /admin/idempotency` | Idempotency-store counters (entries, replays, conflicts, evictions) |
 
-Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `FORBIDDEN_ROUTE`, `KEY_BANNED`, `RATE_LIMITED`, `CIRCUIT_OPEN`, `NO_ROUTE`, `METHOD_NOT_ALLOWED`, `SCHEMA_VIOLATION`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `INVALID_JSON`, `VALIDATION`, `KEY_EXISTS`, `NOT_FOUND`, `ADMIN_DISABLED`. An upstream that throws becomes `502 UPSTREAM_ERROR` without leaking the internal error detail; a timed-out attempt becomes `504 UPSTREAM_TIMEOUT`.
+Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `FORBIDDEN_ROUTE`, `KEY_BANNED`, `RATE_LIMITED`, `CIRCUIT_OPEN`, `NO_ROUTE`, `METHOD_NOT_ALLOWED`, `SCHEMA_VIOLATION`, `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `INVALID_IDEMPOTENCY_KEY`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `INVALID_JSON`, `VALIDATION`, `KEY_EXISTS`, `NOT_FOUND`, `ADMIN_DISABLED`. An upstream that throws becomes `502 UPSTREAM_ERROR` without leaking the internal error detail; a timed-out attempt becomes `504 UPSTREAM_TIMEOUT`.
 
 ## Honest boundaries
 
-- **Single-process, in-memory state.** Keys, buckets, bans, usage, and circuit breakers live in the gateway process; a restart loses them, and multiple gateway instances do not share rate-limit, ban, or breaker state — there is no distributed consistency story. Breaker windows are per-process observations, so N instances each need their own failure samples before tripping.
+- **Single-process, in-memory state.** Keys, buckets, bans, usage, circuit breakers, and the idempotency store live in the gateway process; a restart loses them, and multiple gateway instances do not share rate-limit, ban, breaker, or dedupe state — there is no distributed consistency story. Breaker windows are per-process observations, so N instances each need their own failure samples before tripping, and an idempotency key is only deduped within the instance that stored it (a multi-instance deployment needs shared storage, e.g. Redis `SET NX` with the same fingerprint rules).
+- **Idempotency covers the gateway hop, not the upstream's own side effects.** Dedupe prevents the gateway from forwarding the same operation twice; if the first attempt executed upstream but the gateway crashed before storing the response, a retry can still double-execute. Exactly-once end to end requires the upstream to honor the key too — the gateway forwards headers unchanged, so it can.
 - **Retries assume idempotency is honest.** The gateway retries only methods that are idempotent by HTTP semantics; an upstream whose `PUT` or `DELETE` is not actually idempotent can still be replayed. Retries also do not re-check bans or rate limits between attempts.
 - **Upstreams are injected handlers**, not real network proxies. The core is transport-agnostic by design (the `node:http` adapter is ~40 lines); wiring real HTTP upstreams means writing a handler that forwards with `fetch`.
 - **Demo-grade auth shape.** Hashed keys and constant-time comparison are real, but there is no TLS, no key-rotation workflow, and no per-key scoping beyond route prefixes. See [SECURITY.md](SECURITY.md).

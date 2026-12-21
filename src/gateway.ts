@@ -17,6 +17,14 @@ import {
   type CircuitSnapshot,
   type ResilienceConfig,
 } from "./resilience.js";
+import {
+  DEFAULT_IDEMPOTENCY,
+  IdempotencyStore,
+  requestFingerprint,
+  type IdempotencyConfig,
+  type IdempotencyStats,
+  type ResolvedIdempotency,
+} from "./idempotency.js";
 
 export {
   assertValidJsonSchema,
@@ -40,6 +48,17 @@ export {
   type CircuitState,
   type ResilienceConfig,
 } from "./resilience.js";
+
+export {
+  DEFAULT_IDEMPOTENCY,
+  IdempotencyStore,
+  requestFingerprint,
+  type IdempotencyConfig,
+  type IdempotencyLookup,
+  type IdempotencyStats,
+  type ResolvedIdempotency,
+  type StoredIdempotentResponse,
+} from "./idempotency.js";
 
 /**
  * api-gateway-ts core.
@@ -69,6 +88,13 @@ export {
  *    same declaration is emitted into the generated OpenAPI 3.1 document
  *    (`GET /openapi.json`), so the published spec cannot drift from
  *    enforcement. See `openapi.ts`.
+ * 7. Idempotency-Key dedupe (opt-in per route) — a retry carrying the
+ *    same `Idempotency-Key` and the same request fingerprint replays
+ *    the stored response instead of re-executing, so a client that
+ *    timed out can safely retry a POST. Same key with a different
+ *    fingerprint is `422 IDEMPOTENCY_KEY_REUSED`; a duplicate arriving
+ *    mid-execution is `409 IDEMPOTENCY_IN_PROGRESS`. See
+ *    `idempotency.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -149,6 +175,13 @@ export interface RouteConfig {
    * fails validation.
    */
   requestSchema?: JsonSchema;
+  /**
+   * Optional Idempotency-Key dedupe for this route (merged over the
+   * gateway-level `idempotency`). Active when this or the gateway-level
+   * option is set. Requests without an `Idempotency-Key` header are
+   * never deduped. See `idempotency.ts` for the exact semantics.
+   */
+  idempotency?: IdempotencyConfig;
   /** OpenAPI operation summary. Defaults to a generated per-method line. */
   summary?: string;
   /** OpenAPI operation description. */
@@ -189,6 +222,12 @@ export interface GatewayOptions {
    * every route; routes may override individual fields.
    */
   resilience?: Partial<ResilienceConfig>;
+  /**
+   * Default Idempotency-Key dedupe policy. Setting it enables dedupe
+   * on every route; routes may override `ttlMs` / `maxEntries`. Each
+   * enabled route gets its own bounded store.
+   */
+  idempotency?: IdempotencyConfig;
   /**
    * OpenAPI document served at `GET /openapi.json`. Enabled by default;
    * the document is generated from the route table (including every
@@ -241,6 +280,10 @@ export interface KeyUsage {
   upstreamTimeouts: number;
   /** Requests rejected by a route `requestSchema` before forwarding. */
   schemaViolations: number;
+  /** Retries answered by replaying a stored idempotent response. */
+  idempotentReplays: number;
+  /** Same idempotency key reused with a different request fingerprint. */
+  idempotencyConflicts: number;
 }
 
 /** Circuit-breaker state for one route, as exposed to operators. */
@@ -387,6 +430,21 @@ function resolveResilience(
   return cfg;
 }
 
+function resolveIdempotency(
+  base: IdempotencyConfig | undefined,
+  override: IdempotencyConfig | undefined,
+  where: string,
+): ResolvedIdempotency {
+  const cfg: ResolvedIdempotency = { ...DEFAULT_IDEMPOTENCY, ...(base ?? {}), ...(override ?? {}) };
+  if (!isPositiveFinite(cfg.ttlMs)) {
+    throw new GatewayConfigError(`${where}: ttlMs must be a positive finite number`);
+  }
+  if (!Number.isInteger(cfg.maxEntries) || cfg.maxEntries < 1) {
+    throw new GatewayConfigError(`${where}: maxEntries must be an integer >= 1`);
+  }
+  return cfg;
+}
+
 function validateAllowedPrefixes(prefixes: unknown): string[] {
   if (!Array.isArray(prefixes) || prefixes.length === 0) {
     throw new GatewayConfigError("allowedPrefixes must be a non-empty array");
@@ -416,6 +474,10 @@ export class ApiGateway {
   /** Resolved resilience policy per route prefix; absent = resilience off. */
   private readonly resilienceByRoute = new Map<string, ResilienceConfig>();
   private readonly breakers = new Map<string, CircuitBreaker>();
+  /** Resolved idempotency policy per route prefix; absent = dedupe off. */
+  private readonly idempotencyByRoute = new Map<string, ResolvedIdempotency>();
+  /** One dedupe store per enabled route, so each route's bound is exact. */
+  private readonly idempotencyStores = new Map<string, IdempotencyStore>();
 
   private readonly keys = new Map<string, KeyRecord>();
   private readonly buckets = new Map<string, Bucket>();
@@ -478,6 +540,15 @@ export class ApiGateway {
         this.resilienceByRoute.set(route.prefix, cfg);
         this.breakers.set(route.prefix, new CircuitBreaker(cfg));
       }
+      if (route.idempotency !== undefined || options.idempotency !== undefined) {
+        const resolved = resolveIdempotency(
+          options.idempotency,
+          route.idempotency,
+          `route ${route.prefix} idempotency`,
+        );
+        this.idempotencyByRoute.set(route.prefix, resolved);
+        this.idempotencyStores.set(route.prefix, new IdempotencyStore(resolved));
+      }
     }
     // Deep-clone route declarations so later caller-side mutation of a
     // schema (or methods/tags/responses) cannot change enforcement or
@@ -487,6 +558,7 @@ export class ApiGateway {
       ...(route.methods !== undefined ? { methods: [...route.methods] } : {}),
       ...(route.rateLimit !== undefined ? { rateLimit: { ...route.rateLimit } } : {}),
       ...(route.resilience !== undefined ? { resilience: { ...route.resilience } } : {}),
+      ...(route.idempotency !== undefined ? { idempotency: { ...route.idempotency } } : {}),
       ...(route.requestSchema !== undefined
         ? { requestSchema: structuredClone(route.requestSchema) }
         : {}),
@@ -599,6 +671,8 @@ export class ApiGateway {
       upstreamRetries: 0,
       upstreamTimeouts: 0,
       schemaViolations: 0,
+      idempotentReplays: 0,
+      idempotencyConflicts: 0,
     });
     return {
       id,
@@ -704,6 +778,34 @@ export class ApiGateway {
     return true;
   }
 
+  // ----------------------------------------------------------- idempotency
+
+  /** Dedupe-store counters aggregated across idempotency-enabled routes. */
+  idempotencyStats(): IdempotencyStats {
+    const total: IdempotencyStats = {
+      entries: 0,
+      inFlight: 0,
+      stored: 0,
+      replays: 0,
+      conflicts: 0,
+      inProgressRejections: 0,
+      expirations: 0,
+      evictions: 0,
+    };
+    for (const store of this.idempotencyStores.values()) {
+      const s = store.stats(this.now());
+      total.entries += s.entries;
+      total.inFlight += s.inFlight;
+      total.stored += s.stored;
+      total.replays += s.replays;
+      total.conflicts += s.conflicts;
+      total.inProgressRejections += s.inProgressRejections;
+      total.expirations += s.expirations;
+      total.evictions += s.evictions;
+    }
+    return total;
+  }
+
   // -------------------------------------------------------------- openapi
 
   /**
@@ -719,7 +821,12 @@ export class ApiGateway {
     // enables breakers on every route) is reflected too.
     const routes = this.routes.map((route) => {
       const resilience = this.resilienceByRoute.get(route.prefix);
-      return resilience === undefined ? route : { ...route, resilience };
+      const idempotency = this.idempotencyByRoute.get(route.prefix);
+      return {
+        ...route,
+        ...(resilience === undefined ? {} : { resilience }),
+        ...(idempotency === undefined ? {} : { idempotency }),
+      };
     });
     return generateOpenApi(routes, this.openApiInfo);
   }
@@ -818,12 +925,84 @@ export class ApiGateway {
       );
     }
 
-    // 6. Request-schema contract. Validated before the burst heuristic,
+    // 6. Idempotency-Key dedupe (routes that opt in). Resolved before
+    //    the schema contract, burst heuristic, breaker, and bucket: a
+    //    replay is answered from the store without consuming any of
+    //    them, and a fingerprint conflict is reported as a key-reuse
+    //    error even if the new body would also fail the schema. A
+    //    first attempt claims the key in-flight; every later exit
+    //    path either completes the claim (upstream answered < 500)
+    //    or releases it, so a rejected/failed attempt never poisons
+    //    the key for a legitimate retry.
+    let idemClaim: { scopeKey: string; fingerprint: string; ttlMs: number } | undefined;
+    const idemStore = this.idempotencyStores.get(route.prefix);
+    const releaseIdem = (): void => {
+      if (idemClaim !== undefined && idemStore !== undefined) {
+        idemStore.release(idemClaim.scopeKey, idemClaim.fingerprint);
+      }
+    };
+    const idemPolicy = this.idempotencyByRoute.get(route.prefix);
+    const presentedIdemKey = headers["idempotency-key"];
+    if (idemPolicy !== undefined && idemStore !== undefined && presentedIdemKey !== undefined) {
+      if (presentedIdemKey.length === 0 || presentedIdemKey.length > 255) {
+        this.record(key.id, method, path, route.prefix, 400, "idempotency_invalid_key");
+        return errorResponse(
+          400,
+          "INVALID_IDEMPOTENCY_KEY",
+          "Idempotency-Key must be 1-255 characters",
+          { "x-gateway-route": route.prefix },
+        );
+      }
+      const fingerprint = requestFingerprint(method, path, body);
+      const scopeKey = `${key.id}\n${route.prefix}\n${presentedIdemKey}`;
+      const lookup = idemStore.begin(
+        scopeKey,
+        fingerprint,
+        this.now(),
+        idemPolicy.ttlMs,
+      );
+      if (lookup.kind === "replay") {
+        if (usage !== undefined) usage.idempotentReplays += 1;
+        this.record(key.id, method, path, route.prefix, lookup.response.status, "idempotent_replay");
+        return {
+          status: lookup.response.status,
+          headers: {
+            ...lookup.response.headers,
+            "idempotent-replay": "true",
+            "x-gateway-route": route.prefix,
+          },
+          body: lookup.response.body,
+        };
+      }
+      if (lookup.kind === "conflict") {
+        if (usage !== undefined) usage.idempotencyConflicts += 1;
+        this.record(key.id, method, path, route.prefix, 422, "idempotency_conflict");
+        return errorResponse(
+          422,
+          "IDEMPOTENCY_KEY_REUSED",
+          "Idempotency-Key was already used with a different request",
+          { "x-gateway-route": route.prefix },
+        );
+      }
+      if (lookup.kind === "in-progress") {
+        this.record(key.id, method, path, route.prefix, 409, "idempotency_in_progress");
+        return errorResponse(
+          409,
+          "IDEMPOTENCY_IN_PROGRESS",
+          "a request with this Idempotency-Key is still executing; retry shortly",
+          { "retry-after": "1", "x-gateway-route": route.prefix },
+        );
+      }
+      idemClaim = { scopeKey, fingerprint, ttlMs: idemPolicy.ttlMs };
+    }
+
+    // 7. Request-schema contract. Validated before the burst heuristic,
     //    breaker, and token bucket so a malformed body never consumes a
     //    token, a half-open probe slot, or an upstream call.
     if (route.requestSchema !== undefined) {
       const violations = validateRequestBody(body, route.requestSchema);
       if (violations.length > 0) {
+        releaseIdem();
         if (usage !== undefined) usage.schemaViolations += 1;
         this.record(key.id, method, path, route.prefix, 422, "schema_violation");
         return {
@@ -840,11 +1019,12 @@ export class ApiGateway {
       }
     }
 
-    // 7. Burst heuristic: count this authorized attempt, then judge.
+    // 8. Burst heuristic: count this authorized attempt, then judge.
     const state = this.abuseState(key.id);
     this.pruneAbuse(state);
     state.attempts.push(this.now());
     if (state.attempts.length > this.abuse.burstLimit) {
+      releaseIdem();
       const created = this.createBan(
         key.id,
         "BURST",
@@ -855,7 +1035,7 @@ export class ApiGateway {
       return bannedResponse(created, this.now());
     }
 
-    // 8. Circuit breaker (resilience-enabled routes only). Checked before
+    // 9. Circuit breaker (resilience-enabled routes only). Checked before
     //    the token bucket so fast-fails never consume a client's tokens.
     const resilience = this.resilienceByRoute.get(route.prefix);
     const breaker = this.breakers.get(route.prefix);
@@ -863,6 +1043,7 @@ export class ApiGateway {
     if (breaker !== undefined) {
       const acquired = breaker.tryAcquire(this.now());
       if (!acquired.allowed) {
+        releaseIdem();
         if (usage !== undefined) usage.circuitOpenRejections += 1;
         const snap = breaker.snapshot(this.now());
         const retryAfterSeconds = Math.max(1, Math.ceil(snap.cooldownRemainingMs / 1000));
@@ -881,7 +1062,7 @@ export class ApiGateway {
       probe = acquired.probe;
     }
 
-    // 9. Token bucket per (key, route).
+    // 10. Token bucket per (key, route).
     const limit = route.rateLimit ?? this.defaultRateLimit;
     const bucket = this.consumeToken(key.id, route.prefix, limit);
     const rateHeaders: Record<string, string> = {
@@ -890,6 +1071,7 @@ export class ApiGateway {
       "x-gateway-route": route.prefix,
     };
     if (!bucket.allowed) {
+      releaseIdem();
       if (probe) breaker?.releaseProbe();
       if (usage !== undefined) usage.rateLimited += 1;
       this.record(key.id, method, path, route.prefix, 429, "rate_limited");
@@ -899,7 +1081,7 @@ export class ApiGateway {
       });
     }
 
-    // 10. Proxy to the upstream, applying the timeout/retry policy. The
+    // 11. Proxy to the upstream, applying the timeout/retry policy. The
     //    breaker and the abuse heuristics judge the final outcome only;
     //    individual retry attempts do not multiply their samples.
     const upstream = this.upstreams[route.upstream];
@@ -937,6 +1119,7 @@ export class ApiGateway {
           };
 
     if (outcome.kind === "timeout") {
+      releaseIdem();
       if (usage !== undefined) {
         usage.proxied += 1;
         usage.upstreamErrors += 1;
@@ -951,6 +1134,7 @@ export class ApiGateway {
       });
     }
     if (outcome.kind === "error") {
+      releaseIdem();
       if (usage !== undefined) {
         usage.proxied += 1;
         usage.upstreamErrors += 1;
@@ -974,9 +1158,36 @@ export class ApiGateway {
     breaker?.recordOutcome(this.now(), isError, probe);
     this.recordOutcome(key.id, isError);
     this.record(key.id, method, path, route.prefix, status, "proxied");
+    // Idempotency settlement: an upstream answer below 500 is the
+    // operation's result and is stored for replay; a 5xx is a failed
+    // attempt, so the key is released and a retry may re-execute.
+    let idemHeaders: Record<string, string> = {};
+    if (idemClaim !== undefined && idemStore !== undefined) {
+      if (isError) {
+        releaseIdem();
+      } else {
+        idemStore.complete(
+          idemClaim.scopeKey,
+          idemClaim.fingerprint,
+          {
+            status,
+            headers: { ...(upstreamResponse.headers ?? {}) },
+            body: upstreamResponse.body ?? "",
+          },
+          this.now(),
+          idemClaim.ttlMs,
+        );
+        idemHeaders = { "idempotent-replay": "false" };
+      }
+    }
     return {
       status,
-      headers: { ...(upstreamResponse.headers ?? {}), ...rateHeaders, ...circuitHeadersNow() },
+      headers: {
+        ...(upstreamResponse.headers ?? {}),
+        ...rateHeaders,
+        ...circuitHeadersNow(),
+        ...idemHeaders,
+      },
       body: upstreamResponse.body ?? "",
     };
   }
@@ -1162,6 +1373,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "circuits" && method === "GET") {
       return jsonResponse(200, { circuits: this.circuitStates() });
+    }
+    if (segments.length === 2 && segments[1] === "idempotency" && method === "GET") {
+      return jsonResponse(200, { idempotency: this.idempotencyStats() });
     }
     if (segments.length === 2 && segments[1] === "bans" && method === "GET") {
       return jsonResponse(200, { bans: this.listBans() });

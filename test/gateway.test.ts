@@ -304,6 +304,8 @@ test("usage counters are exact across outcomes", async () => {
     upstreamRetries: 0,
     upstreamTimeouts: 0,
     schemaViolations: 0,
+    idempotentReplays: 0,
+    idempotencyConflicts: 0,
   });
 });
 

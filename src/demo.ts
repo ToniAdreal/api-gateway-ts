@@ -29,6 +29,7 @@ async function main(): Promise<void> {
         prefix: "/orders",
         upstream: "echo",
         methods: ["POST"],
+        idempotency: { ttlMs: 60_000 },
         summary: "Create an order",
         responses: { "200": "Order accepted by the echo upstream." },
         requestSchema: {
@@ -139,6 +140,24 @@ async function main(): Promise<void> {
   };
   await postOrder("key-b   ", JSON.stringify({ customerId: "cust_42", total: 19.99 }));
   await postOrder("key-b   ", JSON.stringify({ customerId: "bob", total: -5, coupon: "X" }));
+
+  console.log("== idempotency: /orders POST retried with the same Idempotency-Key ==");
+  const postOrderKeyed = async (label: string, body: string, idemKey: string): Promise<void> => {
+    const res = await gateway.handle({
+      method: "POST",
+      path: "/orders",
+      headers: { "x-api-key": keyB.apiKey, "idempotency-key": idemKey },
+      body,
+    });
+    console.log(
+      `${label} POST /orders (Idempotency-Key: ${idemKey}) -> ${res.status} replay=${res.headers["idempotent-replay"] ?? "-"} ${res.body}`,
+    );
+  };
+  const orderBody = JSON.stringify({ customerId: "cust_7", total: 42 });
+  await postOrderKeyed("key-b   ", orderBody, "order-7"); // executes
+  await postOrderKeyed("key-b   ", orderBody, "order-7"); // replays, upstream untouched
+  await postOrderKeyed("key-b   ", JSON.stringify({ customerId: "cust_7", total: 43 }), "order-7"); // 422 key reused
+  console.log(`idempotency stats: ${JSON.stringify(gateway.idempotencyStats())}`);
 
   console.log("== openapi: generated from the same route table ==");
   const spec = await gateway.handle({ method: "GET", path: "/openapi.json" });

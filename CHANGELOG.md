@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Idempotency-Key dedupe (opt-in per route or gateway-wide): `RouteConfig.idempotency` / `GatewayOptions.idempotency` with `ttlMs` (default 24h) and `maxEntries` (default 1000). The first request with a key executes and stores its response; a same-key/same-fingerprint retry (method + path + body SHA-256) replays it with `idempotent-replay: true` without an upstream call or a rate-limit token; same key with a different fingerprint is `422 IDEMPOTENCY_KEY_REUSED`; a duplicate mid-execution is `409 IDEMPOTENCY_IN_PROGRESS`. Only upstream answers below 500 are stored — 5xx/timeout/throw and gateway-side rejections release the key for a legitimate retry. Entries are scoped per API key + route, expire at the exact TTL instant, and the bounded store prunes expired entries before evicting the oldest completed ones (in-flight entries are never evicted).
+- Metering gains `idempotentReplays` and `idempotencyConflicts`; dedupe decisions log outcomes `idempotent_replay` / `idempotency_conflict` / `idempotency_in_progress` / `idempotency_invalid_key`. Store counters via `gateway.idempotencyStats()` and `GET /admin/idempotency`. Enabled routes declare the `Idempotency-Key` header parameter and 409/422 responses in the generated OpenAPI document. New exports: `IdempotencyStore`, `requestFingerprint`, `DEFAULT_IDEMPOTENCY`, and the idempotency types.
+- 19 new tests (91 total); demo extended with a keyed `/orders` retry timeline (execute → replay → key-reuse rejection).
+
 ## 0.3.0
 
 - Per-route request contracts: `RouteConfig.requestSchema` (a fail-closed JSON Schema subset — types, enum, properties/required/additionalProperties, items, numeric and length bounds, pattern) is validated before forwarding. Violations return `422 SCHEMA_VIOLATION` with per-field `{path, keyword, message}` entries and never reach the upstream, the breaker, or the token bucket; non-JSON bodies are violations too. Unknown schema keywords and malformed bounds are construction-time `GatewayConfigError`s.

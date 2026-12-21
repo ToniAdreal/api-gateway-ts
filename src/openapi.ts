@@ -507,6 +507,11 @@ export interface OpenApiRoute {
   responses?: Record<string, string>;
   /** Presence enables 503/504 gateway responses in the spec. */
   resilience?: { timeoutMs?: number };
+  /**
+   * Presence declares the `Idempotency-Key` header parameter plus the
+   * 409/422 dedupe responses in the spec.
+   */
+  idempotency?: { ttlMs?: number };
 }
 
 export type OpenApiDocument = Record<string, unknown>;
@@ -616,10 +621,24 @@ export function generateOpenApi(
               .join(", ")}.`,
           );
         }
-        if (route.requestSchema !== undefined) {
+        if (route.requestSchema !== undefined && route.idempotency !== undefined) {
+          responses["422"] = errorResponse(
+            "Request body failed schema validation (SCHEMA_VIOLATION), or the Idempotency-Key was already used with a different request (IDEMPOTENCY_KEY_REUSED); the upstream is never called.",
+            "#/components/schemas/GatewaySchemaError",
+          );
+        } else if (route.requestSchema !== undefined) {
           responses["422"] = errorResponse(
             "Request body failed schema validation (SCHEMA_VIOLATION); the upstream is never called.",
             "#/components/schemas/GatewaySchemaError",
+          );
+        } else if (route.idempotency !== undefined) {
+          responses["422"] = errorResponse(
+            "The Idempotency-Key was already used with a different request (IDEMPOTENCY_KEY_REUSED); the upstream is never called.",
+          );
+        }
+        if (route.idempotency !== undefined) {
+          responses["409"] = errorResponse(
+            "A request with this Idempotency-Key is still executing (IDEMPOTENCY_IN_PROGRESS); retry shortly to replay its stored response.",
           );
         }
         responses["429"] = errorResponse("Rate limit exceeded (RATE_LIMITED).");
@@ -645,18 +664,28 @@ export function generateOpenApi(
         };
         if (route.description !== undefined) operation["description"] = route.description;
         if (route.tags !== undefined) operation["tags"] = [...route.tags];
+        const parameters: Record<string, unknown>[] = [];
         if (form.subpath) {
-          operation["parameters"] = [
-            {
-              name: "path",
-              in: "path",
-              required: true,
-              description:
-                "Sub-path under the route prefix; forwarded to the upstream with the prefix stripped.",
-              schema: { type: "string" },
-            },
-          ];
+          parameters.push({
+            name: "path",
+            in: "path",
+            required: true,
+            description:
+              "Sub-path under the route prefix; forwarded to the upstream with the prefix stripped.",
+            schema: { type: "string" },
+          });
         }
+        if (route.idempotency !== undefined) {
+          parameters.push({
+            name: "Idempotency-Key",
+            in: "header",
+            required: false,
+            description:
+              "Client-generated key making retries safe: the same key with the same request replays the stored response (Idempotent-Replay: true) instead of re-executing; the same key with a different request is rejected with 422 IDEMPOTENCY_KEY_REUSED.",
+            schema: { type: "string", maxLength: 255 },
+          });
+        }
+        if (parameters.length > 0) operation["parameters"] = parameters;
         if (route.requestSchema !== undefined) {
           operation["requestBody"] = {
             required: true,
