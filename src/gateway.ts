@@ -25,6 +25,16 @@ import {
   type IdempotencyStats,
   type ResolvedIdempotency,
 } from "./idempotency.js";
+import {
+  DEFAULT_TENANT_ID,
+  QuotaConfigError,
+  quotaHeaders,
+  resolveTenants,
+  TenantQuotaTracker,
+  type TenantConfig,
+  type TenantQuotaSnapshot,
+  type TenantUsage,
+} from "./quota.js";
 
 export {
   assertValidJsonSchema,
@@ -59,6 +69,23 @@ export {
   type ResolvedIdempotency,
   type StoredIdempotentResponse,
 } from "./idempotency.js";
+
+export {
+  DEFAULT_TENANT_ID,
+  QuotaConfigError,
+  quotaHeaders,
+  resolveTenants,
+  TenantQuotaTracker,
+  type QuotaCheck,
+  type QuotaOveragePolicy,
+  type ResolvedTenant,
+  type ResolvedTenantQuota,
+  type TenantConfig,
+  type TenantKeyUsage,
+  type TenantQuotaConfig,
+  type TenantQuotaSnapshot,
+  type TenantUsage,
+} from "./quota.js";
 
 /**
  * api-gateway-ts core.
@@ -95,6 +122,13 @@ export {
  *    fingerprint is `422 IDEMPOTENCY_KEY_REUSED`; a duplicate arriving
  *    mid-execution is `409 IDEMPOTENCY_IN_PROGRESS`. See
  *    `idempotency.ts`.
+ * 8. Multi-tenant quotas — every key belongs to a tenant (keys without
+ *    one land in the unlimited `default` tenant). A tenant may carry a
+ *    per-window admitted-request quota: hard quotas reject over-quota
+ *    requests with `429 QUOTA_EXCEEDED` before the token bucket, soft
+ *    quotas admit and mark them `x-quota-exceeded: true`. Quota counts
+ *    only requests admitted toward an upstream, so schema, breaker,
+ *    and rate-limit rejections never consume it. See `quota.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -124,6 +158,8 @@ export interface UpstreamRequest {
   headers: Record<string, string>;
   body: string;
   keyId: string;
+  /** Tenant the calling key belongs to (`default` when unassigned). */
+  tenantId: string;
   /**
    * Per-attempt abort signal. The gateway aborts it when the route's
    * `timeoutMs` fires; cooperative handlers (e.g. `fetch` wrappers) should
@@ -229,6 +265,13 @@ export interface GatewayOptions {
    */
   idempotency?: IdempotencyConfig;
   /**
+   * Tenant declarations for multi-tenant quotas. Keys bind to a tenant
+   * via `tenantId` at creation; keys without one belong to the
+   * `default` tenant, which is unlimited unless declared here with a
+   * quota. See `quota.ts`.
+   */
+  tenants?: TenantConfig[];
+  /**
    * OpenAPI document served at `GET /openapi.json`. Enabled by default;
    * the document is generated from the route table (including every
    * `requestSchema`) and needs no API key, so disable it where the
@@ -263,6 +306,7 @@ export interface Ban {
 export interface KeyUsage {
   keyId: string;
   label: string;
+  tenantId: string;
   /** Every request attributed to this key (auth passed), whatever the outcome. */
   totalRequests: number;
   /** Requests forwarded to an upstream (including upstream 5xx and throws). */
@@ -284,6 +328,8 @@ export interface KeyUsage {
   idempotentReplays: number;
   /** Same idempotency key reused with a different request fingerprint. */
   idempotencyConflicts: number;
+  /** Requests rejected by the tenant's hard quota before the token bucket. */
+  quotaRejections: number;
 }
 
 /** Circuit-breaker state for one route, as exposed to operators. */
@@ -295,6 +341,7 @@ export interface RouteCircuitSnapshot extends CircuitSnapshot {
 export interface UsageLogEntry {
   ts: number;
   keyId: string | null;
+  tenantId: string | null;
   method: string;
   path: string;
   route: string | null;
@@ -304,6 +351,7 @@ export interface UsageLogEntry {
 
 export interface CreatedKey {
   id: string;
+  tenantId: string;
   /** Plaintext key, returned exactly once. Only its hash is stored. */
   apiKey: string;
   label: string;
@@ -314,6 +362,7 @@ export interface CreatedKey {
 export interface KeyInfo {
   id: string;
   label: string;
+  tenantId: string;
   allowedPrefixes: string[];
   createdAt: number;
   revoked: boolean;
@@ -329,6 +378,7 @@ export class GatewayConfigError extends Error {
 interface KeyRecord {
   id: string;
   label: string;
+  tenantId: string;
   keyHashHex: string;
   allowedPrefixes: string[];
   createdAt: number;
@@ -478,6 +528,7 @@ export class ApiGateway {
   private readonly idempotencyByRoute = new Map<string, ResolvedIdempotency>();
   /** One dedupe store per enabled route, so each route's bound is exact. */
   private readonly idempotencyStores = new Map<string, IdempotencyStore>();
+  private readonly quotas: TenantQuotaTracker;
 
   private readonly keys = new Map<string, KeyRecord>();
   private readonly buckets = new Map<string, Bucket>();
@@ -487,6 +538,12 @@ export class ApiGateway {
   private readonly log: UsageLogEntry[] = [];
 
   constructor(options: GatewayOptions) {
+    try {
+      this.quotas = new TenantQuotaTracker(resolveTenants(options.tenants));
+    } catch (err) {
+      if (err instanceof QuotaConfigError) throw new GatewayConfigError(err.message);
+      throw err;
+    }
     if (!Array.isArray(options.routes) || options.routes.length === 0) {
       throw new GatewayConfigError("routes must be a non-empty array");
     }
@@ -625,11 +682,17 @@ export class ApiGateway {
     allowedPrefixes: string[];
     label?: string;
     id?: string;
+    /** Tenant this key bills against. Defaults to the `default` tenant. */
+    tenantId?: string;
   }): CreatedKey {
     if (typeof input.apiKey !== "string" || input.apiKey.length < 8) {
       throw new GatewayConfigError("apiKey must be a string of at least 8 characters");
     }
     const allowedPrefixes = validateAllowedPrefixes(input.allowedPrefixes);
+    const tenantId = input.tenantId ?? DEFAULT_TENANT_ID;
+    if (typeof tenantId !== "string" || !this.quotas.has(tenantId)) {
+      throw new GatewayConfigError(`unknown tenant id: ${String(input.tenantId)}`);
+    }
     const keyHashHex = sha256Hex(input.apiKey);
     for (const existing of this.keys.values()) {
       if (existing.keyHashHex === keyHashHex) {
@@ -652,6 +715,7 @@ export class ApiGateway {
     const record: KeyRecord = {
       id,
       label: input.label ?? "",
+      tenantId,
       keyHashHex,
       allowedPrefixes,
       createdAt: this.now(),
@@ -661,6 +725,7 @@ export class ApiGateway {
     this.usage.set(id, {
       keyId: id,
       label: record.label,
+      tenantId,
       totalRequests: 0,
       proxied: 0,
       rateLimited: 0,
@@ -673,9 +738,11 @@ export class ApiGateway {
       schemaViolations: 0,
       idempotentReplays: 0,
       idempotencyConflicts: 0,
+      quotaRejections: 0,
     });
     return {
       id,
+      tenantId,
       apiKey: input.apiKey,
       label: record.label,
       allowedPrefixes: [...allowedPrefixes],
@@ -684,12 +751,17 @@ export class ApiGateway {
   }
 
   /** Generate a fresh API key (`gwk_…`) and register it. */
-  createKey(input: { allowedPrefixes: string[]; label?: string }): CreatedKey {
+  createKey(input: {
+    allowedPrefixes: string[];
+    label?: string;
+    tenantId?: string;
+  }): CreatedKey {
     const apiKey = `gwk_${randomBytes(24).toString("base64url")}`;
     const created = this.addKey({
       apiKey,
       allowedPrefixes: input.allowedPrefixes,
       ...(input.label !== undefined ? { label: input.label } : {}),
+      ...(input.tenantId !== undefined ? { tenantId: input.tenantId } : {}),
     });
     return created;
   }
@@ -707,6 +779,7 @@ export class ApiGateway {
     return [...this.keys.values()].map((k) => ({
       id: k.id,
       label: k.label,
+      tenantId: k.tenantId,
       allowedPrefixes: [...k.allowedPrefixes],
       createdAt: k.createdAt,
       revoked: k.revoked,
@@ -806,6 +879,37 @@ export class ApiGateway {
     return total;
   }
 
+  // ---------------------------------------------------------------- quotas
+
+  /**
+   * Quota snapshot for one tenant (current window), or `undefined`
+   * when the tenant id is unknown.
+   */
+  tenantQuota(tenantId: string): TenantQuotaSnapshot | undefined {
+    if (!this.quotas.has(tenantId)) return undefined;
+    return this.quotas.snapshot(tenantId, this.now());
+  }
+
+  /**
+   * Per-tenant usage view: quota snapshot plus per-key admitted counts
+   * for the current window, including keys with zero usage. Ordered by
+   * tenant declaration (`default` last when it was auto-created).
+   */
+  tenantUsage(): TenantUsage[] {
+    return this.quotas.tenantIds().map((tenantId) => this.tenantUsageFor(tenantId)!);
+  }
+
+  /** One tenant's usage view, or `undefined` for an unknown tenant id. */
+  tenantUsageFor(tenantId: string): TenantUsage | undefined {
+    if (!this.quotas.has(tenantId)) return undefined;
+    const usage = this.quotas.usage(tenantId, this.now());
+    const usedByKey = new Map(usage.keys.map((k) => [k.keyId, k.used]));
+    const keys = [...this.keys.values()]
+      .filter((k) => k.tenantId === tenantId)
+      .map((k) => ({ keyId: k.id, used: usedByKey.get(k.id) ?? 0 }));
+    return { ...usage, keys };
+  }
+
   // -------------------------------------------------------------- openapi
 
   /**
@@ -871,7 +975,7 @@ export class ApiGateway {
     // The generated OpenAPI document is public documentation surface:
     // no API key, no metering attribution, one usage-log entry.
     if (this.openApiEnabled && method === "GET" && path === "/openapi.json") {
-      this.record(null, method, path, null, 200, "openapi");
+      this.record(null, null, method, path, null, 200, "openapi");
       return jsonResponse(200, this.openApiDocument());
     }
 
@@ -879,7 +983,7 @@ export class ApiGateway {
     const presented = headers["x-api-key"];
     const key = presented === undefined ? undefined : this.authenticate(presented);
     if (key === undefined) {
-      this.record(null, method, path, null, 401, "unauthorized");
+      this.record(null, null, method, path, null, 401, "unauthorized");
       return errorResponse(401, "UNAUTHORIZED", "missing or invalid API key");
     }
     const usage = this.usage.get(key.id);
@@ -889,14 +993,14 @@ export class ApiGateway {
     const ban = this.activeBan(key.id);
     if (ban !== undefined) {
       if (usage !== undefined) usage.bannedRejections += 1;
-      this.record(key.id, method, path, null, 403, "banned");
+      this.record(key.id, key.tenantId, method, path, null, 403, "banned");
       return bannedResponse(ban, this.now());
     }
 
     // 3. Route match (longest prefix wins).
     const route = this.matchRoute(path);
     if (route === undefined) {
-      this.record(key.id, method, path, null, 404, "no_route");
+      this.record(key.id, key.tenantId, method, path, null, 404, "no_route");
       return errorResponse(404, "NO_ROUTE", `no route matches ${path}`);
     }
 
@@ -905,7 +1009,7 @@ export class ApiGateway {
       route.methods !== undefined &&
       !route.methods.some((m) => m.toUpperCase() === method)
     ) {
-      this.record(key.id, method, path, route.prefix, 405, "method_not_allowed");
+      this.record(key.id, key.tenantId, method, path, route.prefix, 405, "method_not_allowed");
       return errorResponse(
         405,
         "METHOD_NOT_ALLOWED",
@@ -917,7 +1021,7 @@ export class ApiGateway {
     // 5. Per-key route permission.
     if (!key.allowedPrefixes.includes("*") && !key.allowedPrefixes.includes(route.prefix)) {
       if (usage !== undefined) usage.forbidden += 1;
-      this.record(key.id, method, path, route.prefix, 403, "forbidden");
+      this.record(key.id, key.tenantId, method, path, route.prefix, 403, "forbidden");
       return errorResponse(
         403,
         "FORBIDDEN_ROUTE",
@@ -945,7 +1049,7 @@ export class ApiGateway {
     const presentedIdemKey = headers["idempotency-key"];
     if (idemPolicy !== undefined && idemStore !== undefined && presentedIdemKey !== undefined) {
       if (presentedIdemKey.length === 0 || presentedIdemKey.length > 255) {
-        this.record(key.id, method, path, route.prefix, 400, "idempotency_invalid_key");
+        this.record(key.id, key.tenantId, method, path, route.prefix, 400, "idempotency_invalid_key");
         return errorResponse(
           400,
           "INVALID_IDEMPOTENCY_KEY",
@@ -963,7 +1067,7 @@ export class ApiGateway {
       );
       if (lookup.kind === "replay") {
         if (usage !== undefined) usage.idempotentReplays += 1;
-        this.record(key.id, method, path, route.prefix, lookup.response.status, "idempotent_replay");
+        this.record(key.id, key.tenantId, method, path, route.prefix, lookup.response.status, "idempotent_replay");
         return {
           status: lookup.response.status,
           headers: {
@@ -976,7 +1080,7 @@ export class ApiGateway {
       }
       if (lookup.kind === "conflict") {
         if (usage !== undefined) usage.idempotencyConflicts += 1;
-        this.record(key.id, method, path, route.prefix, 422, "idempotency_conflict");
+        this.record(key.id, key.tenantId, method, path, route.prefix, 422, "idempotency_conflict");
         return errorResponse(
           422,
           "IDEMPOTENCY_KEY_REUSED",
@@ -985,7 +1089,7 @@ export class ApiGateway {
         );
       }
       if (lookup.kind === "in-progress") {
-        this.record(key.id, method, path, route.prefix, 409, "idempotency_in_progress");
+        this.record(key.id, key.tenantId, method, path, route.prefix, 409, "idempotency_in_progress");
         return errorResponse(
           409,
           "IDEMPOTENCY_IN_PROGRESS",
@@ -1004,7 +1108,7 @@ export class ApiGateway {
       if (violations.length > 0) {
         releaseIdem();
         if (usage !== undefined) usage.schemaViolations += 1;
-        this.record(key.id, method, path, route.prefix, 422, "schema_violation");
+        this.record(key.id, key.tenantId, method, path, route.prefix, 422, "schema_violation");
         return {
           status: 422,
           headers: { "content-type": "application/json", "x-gateway-route": route.prefix },
@@ -1031,11 +1135,51 @@ export class ApiGateway {
         `${state.attempts.length} authorized attempts within ${this.abuse.windowMs}ms (limit ${this.abuse.burstLimit})`,
       );
       if (usage !== undefined) usage.bannedRejections += 1;
-      this.record(key.id, method, path, route.prefix, 403, "banned");
+      this.record(key.id, key.tenantId, method, path, route.prefix, 403, "banned");
       return bannedResponse(created, this.now());
     }
 
-    // 9. Circuit breaker (resilience-enabled routes only). Checked before
+    // 9. Tenant quota. Checked before the breaker and the token bucket
+    //    so an over-quota tenant is rejected with its own named error
+    //    (429 QUOTA_EXCEEDED, distinct from RATE_LIMITED) without
+    //    spending a probe slot or a bucket token. The request is only
+    //    counted against the quota once it is admitted past the bucket
+    //    (step 11), so breaker/rate-limit rejections never consume it.
+    const quotaCheck = this.quotas.check(key.tenantId, this.now());
+    if (!quotaCheck.allowed) {
+      releaseIdem();
+      if (usage !== undefined) usage.quotaRejections += 1;
+      const snap = quotaCheck.snapshot;
+      const retryAfterSeconds = Math.max(
+        1,
+        Math.ceil(((snap.resetAt ?? this.now()) - this.now()) / 1000),
+      );
+      this.record(key.id, key.tenantId, method, path, route.prefix, 429, "quota_exceeded");
+      return {
+        status: 429,
+        headers: {
+          "content-type": "application/json",
+          ...quotaHeaders(snap),
+          "retry-after": String(retryAfterSeconds),
+          "x-gateway-route": route.prefix,
+        },
+        body: JSON.stringify({
+          error: {
+            code: "QUOTA_EXCEEDED",
+            message: `tenant ${key.tenantId} quota exceeded (${snap.used}/${snap.limit} in the current window)`,
+          },
+          quota: {
+            tenantId: snap.tenantId,
+            limit: snap.limit,
+            used: snap.used,
+            remaining: snap.remaining,
+            resetAt: snap.resetAt,
+          },
+        }),
+      };
+    }
+
+    // 10. Circuit breaker (resilience-enabled routes only). Checked before
     //    the token bucket so fast-fails never consume a client's tokens.
     const resilience = this.resilienceByRoute.get(route.prefix);
     const breaker = this.breakers.get(route.prefix);
@@ -1047,7 +1191,7 @@ export class ApiGateway {
         if (usage !== undefined) usage.circuitOpenRejections += 1;
         const snap = breaker.snapshot(this.now());
         const retryAfterSeconds = Math.max(1, Math.ceil(snap.cooldownRemainingMs / 1000));
-        this.record(key.id, method, path, route.prefix, 503, "circuit_open");
+        this.record(key.id, key.tenantId, method, path, route.prefix, 503, "circuit_open");
         return errorResponse(
           503,
           "CIRCUIT_OPEN",
@@ -1055,6 +1199,7 @@ export class ApiGateway {
           {
             "retry-after": String(retryAfterSeconds),
             "x-circuit-state": snap.state,
+            ...quotaHeaders(quotaCheck.snapshot),
             "x-gateway-route": route.prefix,
           },
         );
@@ -1062,26 +1207,35 @@ export class ApiGateway {
       probe = acquired.probe;
     }
 
-    // 10. Token bucket per (key, route).
+    // 11. Token bucket per (key, route).
     const limit = route.rateLimit ?? this.defaultRateLimit;
     const bucket = this.consumeToken(key.id, route.prefix, limit);
     const rateHeaders: Record<string, string> = {
       "x-ratelimit-limit": String(limit.capacity),
       "x-ratelimit-remaining": String(Math.floor(Math.max(0, bucket.tokens))),
+      ...quotaHeaders(quotaCheck.snapshot),
       "x-gateway-route": route.prefix,
     };
     if (!bucket.allowed) {
       releaseIdem();
       if (probe) breaker?.releaseProbe();
       if (usage !== undefined) usage.rateLimited += 1;
-      this.record(key.id, method, path, route.prefix, 429, "rate_limited");
+      this.record(key.id, key.tenantId, method, path, route.prefix, 429, "rate_limited");
       return errorResponse(429, "RATE_LIMITED", "rate limit exceeded", {
         ...rateHeaders,
         "retry-after": String(bucket.retryAfterSeconds),
       });
     }
 
-    // 11. Proxy to the upstream, applying the timeout/retry policy. The
+    // Admitted: count the request against the tenant quota now (before
+    // any await, so concurrent calls cannot both slip past a hard
+    // limit) and refresh the quota headers to post-admission values.
+    Object.assign(
+      rateHeaders,
+      quotaHeaders(this.quotas.commit(key.tenantId, key.id, this.now())),
+    );
+
+    // 12. Proxy to the upstream, applying the timeout/retry policy. The
     //    breaker and the abuse heuristics judge the final outcome only;
     //    individual retry attempts do not multiply their samples.
     const upstream = this.upstreams[route.upstream];
@@ -1101,6 +1255,7 @@ export class ApiGateway {
         headers,
         body,
         keyId: key.id,
+        tenantId: key.tenantId,
       });
       const failed = outcome.kind !== "response" || outcome.response.status >= 500;
       if (!failed || !mayRetry || attempts > maxRetries) break;
@@ -1127,7 +1282,7 @@ export class ApiGateway {
       }
       breaker?.recordOutcome(this.now(), true, probe);
       this.recordOutcome(key.id, true);
-      this.record(key.id, method, path, route.prefix, 504, "upstream_timeout");
+      this.record(key.id, key.tenantId, method, path, route.prefix, 504, "upstream_timeout");
       return errorResponse(504, "UPSTREAM_TIMEOUT", "upstream request timed out", {
         ...rateHeaders,
         ...circuitHeadersNow(),
@@ -1141,7 +1296,7 @@ export class ApiGateway {
       }
       breaker?.recordOutcome(this.now(), true, probe);
       this.recordOutcome(key.id, true);
-      this.record(key.id, method, path, route.prefix, 502, "upstream_error");
+      this.record(key.id, key.tenantId, method, path, route.prefix, 502, "upstream_error");
       return errorResponse(502, "UPSTREAM_ERROR", "upstream request failed", {
         ...rateHeaders,
         ...circuitHeadersNow(),
@@ -1157,7 +1312,7 @@ export class ApiGateway {
     }
     breaker?.recordOutcome(this.now(), isError, probe);
     this.recordOutcome(key.id, isError);
-    this.record(key.id, method, path, route.prefix, status, "proxied");
+    this.record(key.id, key.tenantId, method, path, route.prefix, status, "proxied");
     // Idempotency settlement: an upstream answer below 500 is the
     // operation's result and is stored for replay; a 5xx is a failed
     // attempt, so the key is released and a retry may re-execute.
@@ -1313,6 +1468,7 @@ export class ApiGateway {
 
   private record(
     keyId: string | null,
+    tenantId: string | null,
     method: string,
     path: string,
     route: string | null,
@@ -1322,6 +1478,7 @@ export class ApiGateway {
     const entry: UsageLogEntry = {
       ts: this.now(),
       keyId,
+      tenantId,
       method,
       path,
       route,
@@ -1371,6 +1528,16 @@ export class ApiGateway {
       }
       return jsonResponse(200, usage);
     }
+    if (segments.length === 2 && segments[1] === "tenants" && method === "GET") {
+      return jsonResponse(200, { tenants: this.tenantUsage() });
+    }
+    if (segments.length === 3 && segments[1] === "tenants" && method === "GET") {
+      const tenant = this.tenantUsageFor(segments[2]!);
+      if (tenant === undefined) {
+        return errorResponse(404, "NOT_FOUND", `unknown tenant id: ${segments[2]}`);
+      }
+      return jsonResponse(200, tenant);
+    }
     if (segments.length === 2 && segments[1] === "circuits" && method === "GET") {
       return jsonResponse(200, { circuits: this.circuitStates() });
     }
@@ -1411,6 +1578,14 @@ export class ApiGateway {
             : (() => {
                 throw new GatewayConfigError("label must be a string when set");
               })();
+      const tenantId =
+        obj["tenantId"] === undefined
+          ? undefined
+          : typeof obj["tenantId"] === "string"
+            ? obj["tenantId"]
+            : (() => {
+                throw new GatewayConfigError("tenantId must be a string when set");
+              })();
       let created: CreatedKey;
       if (obj["apiKey"] !== undefined) {
         if (typeof obj["apiKey"] !== "string") {
@@ -1420,11 +1595,13 @@ export class ApiGateway {
           apiKey: obj["apiKey"],
           allowedPrefixes,
           ...(label !== undefined ? { label } : {}),
+          ...(tenantId !== undefined ? { tenantId } : {}),
         });
       } else {
         created = this.createKey({
           allowedPrefixes,
           ...(label !== undefined ? { label } : {}),
+          ...(tenantId !== undefined ? { tenantId } : {}),
         });
       }
       return jsonResponse(201, created);

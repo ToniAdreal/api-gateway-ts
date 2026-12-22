@@ -52,6 +52,7 @@ async function main(): Promise<void> {
       flaky: () => ({ status: flakySequence.shift() ?? flakyFixed, body: "flaky" }),
       retry: () => ({ status: retrySequence.shift() ?? 200, body: "retry" }),
     },
+    tenants: [{ id: "acme", label: "Acme", quota: { limit: 3, windowMs: 60_000 } }],
     adminKey: "demo-admin-key",
     abuse: { windowMs: 10_000, burstLimit: 6, banDurationMs: 30_000 },
     now: () => nowMs,
@@ -68,6 +69,12 @@ async function main(): Promise<void> {
     apiKey: "demo-key-b-0002",
     allowedPrefixes: ["*"],
     label: "key-b",
+  });
+  const keyC = gateway.addKey({
+    apiKey: "demo-key-c-0003",
+    allowedPrefixes: ["*"],
+    label: "key-c",
+    tenantId: "acme",
   });
 
   const call = async (
@@ -88,7 +95,11 @@ async function main(): Promise<void> {
       res.headers["x-circuit-state"] !== undefined
         ? ` circuit=${res.headers["x-circuit-state"]} attempts=${res.headers["x-gateway-attempts"] ?? "-"}`
         : "";
-    console.log(`${label} GET ${path} -> ${res.status}${extra}${circuit} ${res.body}`);
+    const quota =
+      res.headers["x-quota-remaining"] !== undefined
+        ? ` quota-remaining=${res.headers["x-quota-remaining"]}/${res.headers["x-quota-limit"]}`
+        : "";
+    console.log(`${label} GET ${path} -> ${res.status}${extra}${circuit}${quota} ${res.body}`);
     return res;
   };
 
@@ -168,6 +179,16 @@ async function main(): Promise<void> {
   console.log(
     `GET /openapi.json -> ${spec.status} openapi=${specDoc.openapi} paths=${Object.keys(specDoc.paths).join(", ")}`,
   );
+
+  console.log("== tenant quota: acme allows 3 admitted requests per 60s window ==");
+  for (let i = 0; i < 4; i += 1) {
+    await call("key-c   ", "/billing/invoices", keyC.apiKey);
+  }
+  const resetAt = gateway.tenantQuota("acme")!.resetAt!;
+  nowMs = resetAt;
+  console.log("-- fake clock advanced to the quota reset instant: new window --");
+  await call("key-c   ", "/billing/invoices", keyC.apiKey);
+  console.log(`tenant usage: ${JSON.stringify(gateway.tenantUsageFor("acme"))}`);
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({

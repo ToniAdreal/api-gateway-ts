@@ -1,7 +1,7 @@
 {
   "name": "@toniadreal/api-gateway-ts",
-  "version": "0.4.0",
-  "description": "Zero-dependency TypeScript API gateway: hashed API-key auth, per-key+route token-bucket rate limiting, usage metering, abuse bans, per-route circuit breakers with timeouts and bounded retries, per-route JSON request schemas enforced before forwarding and emitted into a generated OpenAPI 3.1 document, and Idempotency-Key dedupe with stored-response replay for safe POST retries",
+  "version": "0.5.0",
+  "description": "Zero-dependency TypeScript API gateway: hashed API-key auth, per-key+route token-bucket rate limiting, multi-tenant usage quotas with hard/soft overage policies, usage metering, abuse bans, per-route circuit breakers with timeouts and bounded retries, per-route JSON request schemas enforced before forwarding and emitted into a generated OpenAPI 3.1 document, and Idempotency-Key dedupe with stored-response replay for safe POST retries",
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -45,7 +45,11 @@
     "idempotency",
     "idempotency-key",
     "payments-api",
-    "exactly-once"
+    "exactly-once",
+    "multi-tenancy",
+    "usage-quotas",
+    "quota",
+    "billing"
   ],
   "license": "MIT",
   "repository": {

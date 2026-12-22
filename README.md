@@ -1,8 +1,8 @@
 # api-gateway-ts
 
-A zero-runtime-dependency API gateway in TypeScript (Node ≥ 20): a route-table reverse-proxy core with hashed API-key auth, per-key+route token-bucket rate limiting, usage metering with a JSONL log, abuse detection that temporarily bans misbehaving keys, opt-in per-route upstream resilience (circuit breaker, timeouts, bounded retries), and per-route JSON request schemas that are both enforced before forwarding and emitted into a generated OpenAPI 3.1 document.
+A zero-runtime-dependency API gateway in TypeScript (Node ≥ 20): a route-table reverse-proxy core with hashed API-key auth, per-key+route token-bucket rate limiting, multi-tenant usage quotas, usage metering with a JSONL log, abuse detection that temporarily bans misbehaving keys, opt-in per-route upstream resilience (circuit breaker, timeouts, bounded retries), and per-route JSON request schemas that are both enforced before forwarding and emitted into a generated OpenAPI 3.1 document.
 
-Built to be read as much as run: every decision path is pinned by tests (91 tests, all passing), the clock, sleep, and jitter randomness are injectable so rate-limit, ban, breaker, and backoff math are all tested deterministically, and the HTTP layer is a thin `node:http` adapter over the same core.
+Built to be read as much as run: every decision path is pinned by tests (106 tests, all passing), the clock, sleep, and jitter randomness are injectable so rate-limit, quota-window, ban, breaker, and backoff math are all tested deterministically, and the HTTP layer is a thin `node:http` adapter over the same core.
 
 ## Quickstart
 
@@ -21,14 +21,15 @@ flowchart LR
   G --> A{Auth: hashed key<br/>+ route permission}
   A --> B{Ban check}
   B --> S{Request schema<br/>per route}
-  S --> CB{Circuit breaker<br/>per route}
+  S --> Q{Tenant quota<br/>per window}
+  Q --> CB{Circuit breaker<br/>per route}
   CB --> R{Token bucket<br/>per key + route}
   R --> U[Upstream handler<br/>timeout + retries]
   G --> M[(Usage counters<br/>+ JSONL log)]
   AD[Admin] -->|"x-admin-key"| G
 ```
 
-Every request walks the same decision chain, in this order: **authenticate → ban check → route match → method allowlist → route permission → idempotency-key dedupe → request-schema validation → burst heuristic → circuit breaker → token bucket → upstream (with timeout/retries)**. Each step either rejects with a named error code or passes the request along, and every decision is written to the usage log. The breaker sits before the token bucket so fast-fails never consume a client's tokens, schema validation sits before both so a malformed body never consumes a token, a half-open probe slot, or an upstream call, and dedupe sits before all three so a replayed response consumes nothing at all.
+Every request walks the same decision chain, in this order: **authenticate → ban check → route match → method allowlist → route permission → idempotency-key dedupe → request-schema validation → burst heuristic → tenant quota → circuit breaker → token bucket → upstream (with timeout/retries)**. Each step either rejects with a named error code or passes the request along, and every decision is written to the usage log. The quota check sits before both so an over-quota tenant gets its own named `429 QUOTA_EXCEEDED` without spending a probe slot or a token, the breaker sits before the token bucket so fast-fails never consume a client's tokens, schema validation sits before both so a malformed body never consumes a token, a half-open probe slot, or an upstream call, and dedupe sits before all three so a replayed response consumes nothing at all.
 
 ## Routing
 
@@ -64,6 +65,31 @@ curl -H "x-api-key: gwk_..." http://localhost:8787/api/users
 A token bucket per (key, route) pair: `capacity` is the burst size, `refillPerSecond` accrues continuously (fractional tokens count, so the math is exact under a fake clock). Over-limit requests get `429 RATE_LIMITED` with a `Retry-After` header in whole seconds; every routed response carries `X-RateLimit-Limit` and `X-RateLimit-Remaining`. Buckets are fully isolated: one key exhausting `/api` does not touch another key, or the same key on `/billing`.
 
 Worked example (capacity 3, refill 1/s): three requests pass, the fourth is `429` with `Retry-After: 1`; after 500 ms the bucket holds half a token and still rejects; at 1000 ms a full token has accrued and the next request passes. `npm run demo` prints exactly this sequence.
+
+## Multi-tenant quotas
+
+Rate limiting bounds a key's instantaneous rate; a quota bounds a tenant's total admitted requests in a billing period. Every key belongs to one tenant: declare tenants in `GatewayOptions.tenants`, bind keys with `tenantId` at creation (`addKey` / `createKey` / `POST /admin/keys`), and keys created without one land in the built-in `default` tenant, which is unlimited unless you declare it with a quota. Binding a key to an undeclared tenant, duplicate tenant ids, and malformed quota config (including typo'd option names) fail closed with `GatewayConfigError`.
+
+```ts
+const gateway = new ApiGateway({
+  routes: [{ prefix: "/api", upstream: "api" }],
+  upstreams: { api },
+  tenants: [
+    { id: "acme", label: "Acme", quota: { limit: 10_000, windowMs: 86_400_000 } },
+    { id: "softco", quota: { limit: 1_000, windowMs: 3_600_000, overage: "soft" } },
+    { id: "internal" }, // unlimited, still metered
+  ],
+});
+const { apiKey } = gateway.createKey({ label: "acme-prod", allowedPrefixes: ["/api"], tenantId: "acme" });
+```
+
+- Windows are fixed and epoch-aligned: a quota with `windowMs` W covers `[floor(now / W) * W, +W)`, so the reset instant is predictable from the clock alone and a request at exactly the reset instant belongs to the next window. The gateway's injectable `now` drives the window math.
+- A request that brings usage exactly to `limit` is admitted. Under the default **hard** policy the next request is `429 QUOTA_EXCEEDED` (distinct from `RATE_LIMITED`) with `Retry-After` to the window reset and a `quota` object in the body; the upstream is never called. Under **soft**, over-quota requests are admitted and marked `x-quota-exceeded: true` so billing can meter the overage. `limit: 0` blocks a hard tenant from its first request.
+- Quota counts only requests admitted toward an upstream: schema violations, circuit-open fast-fails, rate-limited attempts, and idempotent replays consume nothing, while an admitted request counts even if the upstream answers 5xx. The check runs before the breaker and token bucket, the count lands synchronously on admission, so concurrent calls in one process cannot both slip past a hard limit.
+- Quota-bearing responses carry `X-Quota-Limit`, `X-Quota-Remaining` (post-admission on proxied responses), `X-Quota-Reset` (epoch seconds), and `X-Quota-Tenant`; unlimited tenants get no quota headers. The upstream handler also sees `req.tenantId`.
+- Operator view: `gateway.tenantUsage()` / `gateway.tenantUsageFor(id)` / `GET /admin/tenants[/:id]` report per-tenant limit, used, remaining, window start/reset, lifetime hard-rejection count, and per-key admitted counts for the current window (idle keys included at zero). Per-key metering gains `quotaRejections`, and usage-log entries carry `tenantId` with outcome `quota_exceeded` for hard rejections.
+
+Worked example (acme, limit 3 per 60 s, as the demo runs it): three requests pass with `x-quota-remaining` 2, 1, 0; the fourth is `429 QUOTA_EXCEEDED` with `retry-after` to the reset; at the reset instant the next request passes in the fresh window.
 
 ## Request schemas and OpenAPI
 
@@ -184,7 +210,7 @@ Breaker state is operator-visible: `gateway.circuitStates()` / `GET /admin/circu
 
 ## Usage metering
 
-Per-key counters track every attributed decision — `totalRequests`, `proxied`, `rateLimited`, `forbidden`, `bannedRejections`, `upstreamErrors`, plus the resilience counters `circuitOpenRejections`, `upstreamRetries`, `upstreamTimeouts` and the contract counter `schemaViolations` — and each decision appends one JSONL entry (`ts`, `keyId`, `method`, `path`, `route`, `status`, `outcome`). Unauthenticated rejections are logged with `keyId: null` and attributed to nobody.
+Per-key counters track every attributed decision — `totalRequests`, `proxied`, `rateLimited`, `forbidden`, `bannedRejections`, `upstreamErrors`, plus the resilience counters `circuitOpenRejections`, `upstreamRetries`, `upstreamTimeouts`, the contract counter `schemaViolations`, and the quota counter `quotaRejections` (each counter set also carries the key's `tenantId`) — and each decision appends one JSONL entry (`ts`, `keyId`, `tenantId`, `method`, `path`, `route`, `status`, `outcome`). Unauthenticated rejections are logged with `keyId: null` and attributed to nobody.
 
 ```bash
 curl -H "x-admin-key: $GATEWAY_ADMIN_KEY" http://localhost:8787/admin/usage
@@ -213,19 +239,20 @@ Enabled only when `adminKey` is configured (otherwise `/admin/*` is `404 ADMIN_D
 
 | Endpoint | Effect |
 | --- | --- |
-| `POST /admin/keys` | Create a key (`{ label?, allowedPrefixes, apiKey? }`); returns the plaintext once |
+| `POST /admin/keys` | Create a key (`{ label?, allowedPrefixes, apiKey?, tenantId? }`); returns the plaintext once |
 | `GET /admin/keys` | List key metadata (never plaintext or hashes) |
 | `DELETE /admin/keys/:id` | Revoke a key |
 | `GET /admin/usage` / `GET /admin/usage/:keyId` | Per-key counters |
 | `GET /admin/bans` / `DELETE /admin/bans/:keyId` | List active bans / lift one |
 | `GET /admin/circuits` | Circuit-breaker state per resilience-enabled route |
 | `GET /admin/idempotency` | Idempotency-store counters (entries, replays, conflicts, evictions) |
+| `GET /admin/tenants` / `GET /admin/tenants/:id` | Per-tenant quota usage with per-key detail |
 
-Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `FORBIDDEN_ROUTE`, `KEY_BANNED`, `RATE_LIMITED`, `CIRCUIT_OPEN`, `NO_ROUTE`, `METHOD_NOT_ALLOWED`, `SCHEMA_VIOLATION`, `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `INVALID_IDEMPOTENCY_KEY`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `INVALID_JSON`, `VALIDATION`, `KEY_EXISTS`, `NOT_FOUND`, `ADMIN_DISABLED`. An upstream that throws becomes `502 UPSTREAM_ERROR` without leaking the internal error detail; a timed-out attempt becomes `504 UPSTREAM_TIMEOUT`.
+Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `FORBIDDEN_ROUTE`, `KEY_BANNED`, `RATE_LIMITED`, `QUOTA_EXCEEDED`, `CIRCUIT_OPEN`, `NO_ROUTE`, `METHOD_NOT_ALLOWED`, `SCHEMA_VIOLATION`, `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `INVALID_IDEMPOTENCY_KEY`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `INVALID_JSON`, `VALIDATION`, `KEY_EXISTS`, `NOT_FOUND`, `ADMIN_DISABLED`. An upstream that throws becomes `502 UPSTREAM_ERROR` without leaking the internal error detail; a timed-out attempt becomes `504 UPSTREAM_TIMEOUT`.
 
 ## Honest boundaries
 
-- **Single-process, in-memory state.** Keys, buckets, bans, usage, circuit breakers, and the idempotency store live in the gateway process; a restart loses them, and multiple gateway instances do not share rate-limit, ban, breaker, or dedupe state — there is no distributed consistency story. Breaker windows are per-process observations, so N instances each need their own failure samples before tripping, and an idempotency key is only deduped within the instance that stored it (a multi-instance deployment needs shared storage, e.g. Redis `SET NX` with the same fingerprint rules).
+- **Single-process, in-memory state.** Keys, buckets, bans, usage, tenant quota counters, circuit breakers, and the idempotency store live in the gateway process; a restart loses them, and multiple gateway instances do not share rate-limit, quota, ban, breaker, or dedupe state (a multi-instance quota needs shared storage with the same epoch-aligned window arithmetic, or each instance enforces the full limit independently) — there is no distributed consistency story. Breaker windows are per-process observations, so N instances each need their own failure samples before tripping, and an idempotency key is only deduped within the instance that stored it (a multi-instance deployment needs shared storage, e.g. Redis `SET NX` with the same fingerprint rules).
 - **Idempotency covers the gateway hop, not the upstream's own side effects.** Dedupe prevents the gateway from forwarding the same operation twice; if the first attempt executed upstream but the gateway crashed before storing the response, a retry can still double-execute. Exactly-once end to end requires the upstream to honor the key too — the gateway forwards headers unchanged, so it can.
 - **Retries assume idempotency is honest.** The gateway retries only methods that are idempotent by HTTP semantics; an upstream whose `PUT` or `DELETE` is not actually idempotent can still be replayed. Retries also do not re-check bans or rate limits between attempts.
 - **Upstreams are injected handlers**, not real network proxies. The core is transport-agnostic by design (the `node:http` adapter is ~40 lines); wiring real HTTP upstreams means writing a handler that forwards with `fetch`.

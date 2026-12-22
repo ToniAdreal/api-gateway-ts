@@ -641,7 +641,9 @@ export function generateOpenApi(
             "A request with this Idempotency-Key is still executing (IDEMPOTENCY_IN_PROGRESS); retry shortly to replay its stored response.",
           );
         }
-        responses["429"] = errorResponse("Rate limit exceeded (RATE_LIMITED).");
+        responses["429"] = errorResponse(
+          "Rate limit exceeded (RATE_LIMITED), or tenant quota exceeded (QUOTA_EXCEEDED) when tenant quotas are configured.",
+        );
         responses["502"] = errorResponse("Upstream request failed (UPSTREAM_ERROR).");
         if (route.resilience !== undefined) {
           responses["503"] = errorResponse(
