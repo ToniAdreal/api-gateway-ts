@@ -295,6 +295,7 @@ test("usage counters are exact across outcomes", async () => {
     keyId: key.id,
     label: "",
     tenantId: "default",
+    authType: "api-key",
     totalRequests: 6,
     proxied: 4,
     rateLimited: 1,
@@ -308,6 +309,7 @@ test("usage counters are exact across outcomes", async () => {
     idempotentReplays: 0,
     idempotencyConflicts: 0,
     quotaRejections: 0,
+    scopeRejections: 0,
   });
 });
 

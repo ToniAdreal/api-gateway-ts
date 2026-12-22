@@ -512,6 +512,15 @@ export interface OpenApiRoute {
    * 409/422 dedupe responses in the spec.
    */
   idempotency?: { ttlMs?: number };
+  /**
+   * Credential track the gateway enforces on this route. `"jwt"`
+   * declares the `BearerAuth` scheme (with `requiredScopes` as the
+   * operation's scope list); `"either"` declares API-key OR bearer as
+   * two alternative security requirements.
+   */
+  auth?: "api-key" | "jwt" | "either";
+  /** Scopes a JWT caller's token must carry on this route. */
+  requiredScopes?: string[];
 }
 
 export type OpenApiDocument = Record<string, unknown>;
@@ -610,9 +619,18 @@ export function generateOpenApi(
         for (const [status, description] of Object.entries(upstreamResponses)) {
           responses[status] = { description };
         }
-        responses["401"] = errorResponse("Missing or invalid API key (UNAUTHORIZED).");
+        const authMode = route.auth ?? "api-key";
+        responses["401"] = errorResponse(
+          authMode === "jwt"
+            ? "Missing or invalid JWT bearer token (JWT_MISSING_TOKEN / JWT_* verification codes)."
+            : authMode === "either"
+              ? "Missing or invalid API key or JWT bearer token (UNAUTHORIZED / JWT_* verification codes)."
+              : "Missing or invalid API key (UNAUTHORIZED).",
+        );
         responses["403"] = errorResponse(
-          "Key not permitted on this route, or temporarily banned (FORBIDDEN_ROUTE / KEY_BANNED).",
+          route.requiredScopes !== undefined
+            ? `Token missing required scope(s) ${route.requiredScopes.join(", ")} (INSUFFICIENT_SCOPE), key not permitted on this route, or temporarily banned (FORBIDDEN_ROUTE / KEY_BANNED).`
+            : "Key not permitted on this route, or temporarily banned (FORBIDDEN_ROUTE / KEY_BANNED).",
         );
         if (route.methods !== undefined) {
           responses["405"] = errorResponse(
@@ -662,7 +680,15 @@ export function generateOpenApi(
               route.upstream !== undefined ? ` (proxied to ${route.upstream})` : ""
             }`,
           responses,
-          security: [{ ApiKeyAuth: [] }],
+          security:
+            authMode === "jwt"
+              ? [{ BearerAuth: [...(route.requiredScopes ?? [])] }]
+              : authMode === "either"
+                ? [
+                    { ApiKeyAuth: [] },
+                    { BearerAuth: [...(route.requiredScopes ?? [])] },
+                  ]
+                : [{ ApiKeyAuth: [] }],
         };
         if (route.description !== undefined) operation["description"] = route.description;
         if (route.tags !== undefined) operation["tags"] = [...route.tags];
@@ -702,6 +728,7 @@ export function generateOpenApi(
     }
   }
 
+  const usesJwt = routes.some((r) => r.auth === "jwt" || r.auth === "either");
   const document: OpenApiDocument = {
     openapi: "3.1.0",
     info: {
@@ -719,6 +746,17 @@ export function generateOpenApi(
           description:
             "Gateway API key. Keys are stored only as SHA-256 hashes and bound to the route prefixes they may call.",
         },
+        ...(usesJwt
+          ? {
+              BearerAuth: {
+                type: "http",
+                scheme: "bearer",
+                bearerFormat: "JWT",
+                description:
+                  "OAuth 2.0 JWT bearer token, verified against the gateway's configured JWKS/secrets (HS256/RS256). Routes list their required scopes in the operation security requirement.",
+              },
+            }
+          : {}),
       },
       schemas: {
         GatewayError: {

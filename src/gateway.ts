@@ -35,6 +35,15 @@ import {
   type TenantQuotaSnapshot,
   type TenantUsage,
 } from "./quota.js";
+import {
+  JwtConfigError,
+  JwtVerificationError,
+  resolveJwtConfig,
+  verifyJwt,
+  type JwtConfig,
+  type JwtIdentity,
+  type ResolvedJwtConfig,
+} from "./jwt.js";
 
 export {
   assertValidJsonSchema,
@@ -87,6 +96,20 @@ export {
   type TenantUsage,
 } from "./quota.js";
 
+export {
+  JwtConfigError,
+  JwtVerificationError,
+  resolveJwtConfig,
+  verifyJwt,
+  type JwtAlgorithm,
+  type JwtConfig,
+  type JwtErrorCode,
+  type JwtIdentity,
+  type Jwk,
+  type JwksDocument,
+  type ResolvedJwtConfig,
+} from "./jwt.js";
+
 /**
  * api-gateway-ts core.
  *
@@ -129,6 +152,16 @@ export {
  *    quotas admit and mark them `x-quota-exceeded: true`. Quota counts
  *    only requests admitted toward an upstream, so schema, breaker,
  *    and rate-limit rejections never consume it. See `quota.ts`.
+ * 9. JWT bearer auth (opt-in per route) — routes may require an OAuth
+ *    2.0 JWT (`auth: "jwt"`), accept either credential
+ *    (`auth: "either"`), or keep the default API-key track. Tokens
+ *    verify against injected JWKS/secrets (HS256 + RS256, `kid`
+ *    selection, algorithm-confusion rejection, iss/aud/exp/nbf
+ *    validation); a route's `requiredScopes` gates on the token's
+ *    scope claim (`403 INSUFFICIENT_SCOPE`), and the token's tenant
+ *    claim binds quota attribution. JWT callers meter, rate-limit,
+ *    and ban under the principal id `jwt:<sub>`, alongside API keys.
+ *    See `jwt.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -157,9 +190,19 @@ export interface UpstreamRequest {
   routePrefix: string;
   headers: Record<string, string>;
   body: string;
+  /**
+   * Principal id: the API key's id, or `jwt:<sub>` for a JWT caller.
+   * The same id keys metering, rate-limit buckets, and bans.
+   */
   keyId: string;
-  /** Tenant the calling key belongs to (`default` when unassigned). */
+  /** Tenant the caller belongs to (`default` when unassigned). */
   tenantId: string;
+  /** Which credential track authenticated the request. */
+  authType: "api-key" | "jwt";
+  /** JWT `sub` claim; present only for JWT-authenticated requests. */
+  subject?: string;
+  /** Granted JWT scopes; present only for JWT-authenticated requests. */
+  scopes?: string[];
   /**
    * Per-attempt abort signal. The gateway aborts it when the route's
    * `timeoutMs` fires; cooperative handlers (e.g. `fetch` wrappers) should
@@ -185,6 +228,15 @@ export interface RateLimitConfig {
   refillPerSecond: number;
 }
 
+/**
+ * Which credential track a route accepts: `"api-key"` (default, the
+ * `x-api-key` header), `"jwt"` (an OAuth 2.0 JWT bearer token), or
+ * `"either"` (whichever verifies; when both are presented and valid,
+ * the API key identity wins). An invalid credential of the other kind
+ * never poisons a valid one.
+ */
+export type RouteAuthMode = "api-key" | "jwt" | "either";
+
 export interface RouteConfig {
   /** Path prefix this route owns, e.g. "/api". Longest matching prefix wins. */
   prefix: string;
@@ -192,6 +244,19 @@ export interface RouteConfig {
   upstream: string;
   /** Optional method allowlist (case-insensitive). Omit to allow all. */
   methods?: string[];
+  /**
+   * Credential track for this route (default `"api-key"`). `"jwt"` and
+   * `"either"` require `GatewayOptions.jwt` to be configured.
+   */
+  auth?: RouteAuthMode;
+  /**
+   * Scopes a JWT caller's token must carry (all of them) to call this
+   * route; insufficient scope is `403 INSUFFICIENT_SCOPE` naming the
+   * missing scopes. Only valid with `auth: "jwt"` or `"either"`; on
+   * an `"either"` route, API-key callers are authorized by their
+   * route-prefix permission instead and are not scope-gated.
+   */
+  requiredScopes?: string[];
   /** Optional per-route rate limit; falls back to the gateway default. */
   rateLimit?: RateLimitConfig;
   /**
@@ -272,6 +337,15 @@ export interface GatewayOptions {
    */
   tenants?: TenantConfig[];
   /**
+   * JWT bearer verification for routes declaring `auth: "jwt"` or
+   * `"either"`: HS256 secrets and/or an injected JWKS document, plus
+   * issuer/audience allowlists and clock tolerance. Configuring it
+   * without any JWT route (or declaring a JWT route without it) is a
+   * construction error, so the auth track can never be silently off.
+   * See `jwt.ts`.
+   */
+  jwt?: JwtConfig;
+  /**
    * OpenAPI document served at `GET /openapi.json`. Enabled by default;
    * the document is generated from the route table (including every
    * `requestSchema`) and needs no API key, so disable it where the
@@ -304,9 +378,12 @@ export interface Ban {
 }
 
 export interface KeyUsage {
+  /** Principal id: an API key id, or `jwt:<sub>` for a JWT caller. */
   keyId: string;
   label: string;
   tenantId: string;
+  /** Which credential track this principal authenticates with. */
+  authType: "api-key" | "jwt";
   /** Every request attributed to this key (auth passed), whatever the outcome. */
   totalRequests: number;
   /** Requests forwarded to an upstream (including upstream 5xx and throws). */
@@ -330,6 +407,8 @@ export interface KeyUsage {
   idempotencyConflicts: number;
   /** Requests rejected by the tenant's hard quota before the token bucket. */
   quotaRejections: number;
+  /** Requests rejected by a route `requiredScopes` gate (JWT callers). */
+  scopeRejections: number;
 }
 
 /** Circuit-breaker state for one route, as exposed to operators. */
@@ -340,8 +419,11 @@ export interface RouteCircuitSnapshot extends CircuitSnapshot {
 
 export interface UsageLogEntry {
   ts: number;
+  /** Principal id (API key id or `jwt:<sub>`); null when unattributed. */
   keyId: string | null;
   tenantId: string | null;
+  /** Credential track that authenticated; null when unattributed. */
+  authType: "api-key" | "jwt" | null;
   method: string;
   path: string;
   route: string | null;
@@ -383,6 +465,21 @@ interface KeyRecord {
   allowedPrefixes: string[];
   createdAt: number;
   revoked: boolean;
+}
+
+/**
+ * An authenticated caller, whichever track it came through. Metering,
+ * rate-limit buckets, abuse windows, bans, idempotency scope, and
+ * quota attribution all key on `id`, so both tracks share one
+ * enforcement machinery.
+ */
+interface Principal {
+  /** API key id, or `jwt:<sub>` for a JWT caller. */
+  id: string;
+  tenantId: string;
+  kind: "api-key" | "jwt";
+  keyRecord?: KeyRecord;
+  identity?: JwtIdentity;
 }
 
 interface Bucket {
@@ -529,6 +626,8 @@ export class ApiGateway {
   /** One dedupe store per enabled route, so each route's bound is exact. */
   private readonly idempotencyStores = new Map<string, IdempotencyStore>();
   private readonly quotas: TenantQuotaTracker;
+  /** Resolved JWT verifier config; absent when no route accepts JWTs. */
+  private readonly jwt: ResolvedJwtConfig | undefined;
 
   private readonly keys = new Map<string, KeyRecord>();
   private readonly buckets = new Map<string, Bucket>();
@@ -548,6 +647,7 @@ export class ApiGateway {
       throw new GatewayConfigError("routes must be a non-empty array");
     }
     const seenPrefixes = new Set<string>();
+    let jwtRouteCount = 0;
     for (const route of options.routes) {
       if (typeof route.prefix !== "string" || !route.prefix.startsWith("/")) {
         throw new GatewayConfigError(
@@ -570,6 +670,33 @@ export class ApiGateway {
       }
       if (route.rateLimit !== undefined) {
         validateRateLimit(route.rateLimit, `route ${route.prefix} rateLimit`);
+      }
+      if (
+        route.auth !== undefined &&
+        route.auth !== "api-key" &&
+        route.auth !== "jwt" &&
+        route.auth !== "either"
+      ) {
+        throw new GatewayConfigError(
+          `route ${route.prefix} auth must be "api-key", "jwt", or "either": ${String(route.auth)}`,
+        );
+      }
+      if (route.auth === "jwt" || route.auth === "either") jwtRouteCount += 1;
+      if (route.requiredScopes !== undefined) {
+        if (
+          !Array.isArray(route.requiredScopes) ||
+          route.requiredScopes.length === 0 ||
+          route.requiredScopes.some((s) => typeof s !== "string" || s.length === 0)
+        ) {
+          throw new GatewayConfigError(
+            `route ${route.prefix} requiredScopes must be a non-empty array of non-empty strings`,
+          );
+        }
+        if ((route.auth ?? "api-key") === "api-key") {
+          throw new GatewayConfigError(
+            `route ${route.prefix} requiredScopes needs auth "jwt" or "either" (API-key callers are authorized by route permission, not scopes)`,
+          );
+        }
       }
       if (route.requestSchema !== undefined) {
         try {
@@ -607,12 +734,36 @@ export class ApiGateway {
         this.idempotencyStores.set(route.prefix, new IdempotencyStore(resolved));
       }
     }
+    // JWT track wiring fails closed both ways: a JWT route without a
+    // verifier could never authenticate anyone, and a verifier with no
+    // JWT route is dead config the operator probably believes is on.
+    if (jwtRouteCount > 0 && options.jwt === undefined) {
+      throw new GatewayConfigError(
+        'routes declare auth "jwt"/"either" but GatewayOptions.jwt is not configured',
+      );
+    }
+    if (options.jwt !== undefined && jwtRouteCount === 0) {
+      throw new GatewayConfigError(
+        'GatewayOptions.jwt is configured but no route declares auth "jwt" or "either"',
+      );
+    }
+    if (options.jwt !== undefined) {
+      try {
+        this.jwt = resolveJwtConfig(options.jwt);
+      } catch (err) {
+        if (err instanceof JwtConfigError) throw new GatewayConfigError(err.message);
+        throw err;
+      }
+    }
     // Deep-clone route declarations so later caller-side mutation of a
     // schema (or methods/tags/responses) cannot change enforcement or
     // the generated spec behind the gateway's back.
     this.routes = options.routes.map((route) => ({
       ...route,
       ...(route.methods !== undefined ? { methods: [...route.methods] } : {}),
+      ...(route.requiredScopes !== undefined
+        ? { requiredScopes: [...route.requiredScopes] }
+        : {}),
       ...(route.rateLimit !== undefined ? { rateLimit: { ...route.rateLimit } } : {}),
       ...(route.resilience !== undefined ? { resilience: { ...route.resilience } } : {}),
       ...(route.idempotency !== undefined ? { idempotency: { ...route.idempotency } } : {}),
@@ -726,6 +877,7 @@ export class ApiGateway {
       keyId: id,
       label: record.label,
       tenantId,
+      authType: "api-key",
       totalRequests: 0,
       proxied: 0,
       rateLimited: 0,
@@ -739,6 +891,7 @@ export class ApiGateway {
       idempotentReplays: 0,
       idempotencyConflicts: 0,
       quotaRejections: 0,
+      scopeRejections: 0,
     });
     return {
       id,
@@ -907,6 +1060,12 @@ export class ApiGateway {
     const keys = [...this.keys.values()]
       .filter((k) => k.tenantId === tenantId)
       .map((k) => ({ keyId: k.id, used: usedByKey.get(k.id) ?? 0 }));
+    // JWT principals (`jwt:<sub>`) admit against the tenant too; they
+    // have no key record, so append any tracker ids not already listed.
+    const listed = new Set(keys.map((k) => k.keyId));
+    for (const entry of usage.keys) {
+      if (!listed.has(entry.keyId)) keys.push(entry);
+    }
     return { ...usage, keys };
   }
 
@@ -975,41 +1134,186 @@ export class ApiGateway {
     // The generated OpenAPI document is public documentation surface:
     // no API key, no metering attribution, one usage-log entry.
     if (this.openApiEnabled && method === "GET" && path === "/openapi.json") {
-      this.record(null, null, method, path, null, 200, "openapi");
+      this.record(null, method, path, null, 200, "openapi");
       return jsonResponse(200, this.openApiDocument());
     }
 
-    // 1. Authenticate. Unknown, missing, and revoked keys are indistinguishable.
-    const presented = headers["x-api-key"];
-    const key = presented === undefined ? undefined : this.authenticate(presented);
-    if (key === undefined) {
-      this.record(null, null, method, path, null, 401, "unauthorized");
-      return errorResponse(401, "UNAUTHORIZED", "missing or invalid API key");
-    }
-    const usage = this.usage.get(key.id);
-    if (usage !== undefined) usage.totalRequests += 1;
-
-    // 2. Ban check (key-wide, before routing).
-    const ban = this.activeBan(key.id);
-    if (ban !== undefined) {
-      if (usage !== undefined) usage.bannedRejections += 1;
-      this.record(key.id, key.tenantId, method, path, null, 403, "banned");
-      return bannedResponse(ban, this.now());
-    }
-
-    // 3. Route match (longest prefix wins).
+    // 1. Route match + credential authentication. The auth mode is
+    //    per-route, so routing decides which credential a request must
+    //    present — but rejection precedence still protects the route
+    //    table: without a valid credential an unknown path is 401,
+    //    never 404. Both presented credentials are authenticated
+    //    independently; an invalid credential of the other kind never
+    //    poisons a valid one (a garbage Bearer header on an API-key
+    //    route is ignored, and vice versa). Unknown, missing, and
+    //    revoked API keys are indistinguishable.
     const route = this.matchRoute(path);
+    const presentedKey = headers["x-api-key"];
+    const keyRecord =
+      presentedKey === undefined ? undefined : this.authenticate(presentedKey);
+    const bearer = parseBearerToken(headers["authorization"]);
+    let identity: JwtIdentity | undefined;
+    let jwtFailure: { code: string; message: string } | undefined;
+    if (bearer !== undefined && this.jwt !== undefined) {
+      try {
+        identity = verifyJwt(bearer, this.jwt, this.now());
+      } catch (err) {
+        if (err instanceof JwtVerificationError) {
+          jwtFailure = { code: err.code, message: err.message };
+        } else {
+          throw err;
+        }
+      }
+      if (
+        identity !== undefined &&
+        (identity.subject === undefined || identity.subject.length === 0)
+      ) {
+        // A subject-less token has no stable principal to meter,
+        // rate-limit, or ban; the gateway requires `sub`.
+        jwtFailure = {
+          code: "JWT_MISSING_SUBJECT",
+          message: 'token carries no "sub" claim',
+        };
+        identity = undefined;
+      }
+    }
+    const keyPrincipal: Principal | undefined =
+      keyRecord === undefined
+        ? undefined
+        : {
+            id: keyRecord.id,
+            tenantId: keyRecord.tenantId,
+            kind: "api-key",
+            keyRecord,
+          };
+    const jwtPrincipal: Principal | undefined =
+      identity === undefined
+        ? undefined
+        : {
+            id: `jwt:${identity.subject}`,
+            tenantId: identity.tenantId ?? DEFAULT_TENANT_ID,
+            kind: "jwt",
+            identity,
+          };
+
     if (route === undefined) {
-      this.record(key.id, key.tenantId, method, path, null, 404, "no_route");
+      const principal = keyPrincipal ?? jwtPrincipal;
+      if (principal === undefined) {
+        if (jwtFailure !== undefined) {
+          this.record(null, method, path, null, 401, "jwt_rejected");
+          return jwtErrorResponse(jwtFailure);
+        }
+        this.record(null, method, path, null, 401, "unauthorized");
+        return errorResponse(401, "UNAUTHORIZED", "missing or invalid credentials");
+      }
+      this.touchUsage(principal).totalRequests += 1;
+      this.record(principal, method, path, null, 404, "no_route");
       return errorResponse(404, "NO_ROUTE", `no route matches ${path}`);
     }
 
-    // 4. Method allowlist.
+    // 2. Auth-mode gate. On "either" routes the API-key identity wins
+    //    when both credentials verify, so dual-credential clients keep
+    //    their existing metering. A presented-but-invalid bearer token
+    //    is reported by its named JWT code (RFC 6750 invalid_token);
+    //    a valid credential of the wrong kind is attributed in the
+    //    log so operators can see the client used the wrong track.
+    const authMode = route.auth ?? "api-key";
+    const principal =
+      authMode === "api-key"
+        ? keyPrincipal
+        : authMode === "jwt"
+          ? jwtPrincipal
+          : (keyPrincipal ?? jwtPrincipal);
+    if (principal === undefined) {
+      if (authMode !== "api-key" && bearer !== undefined && jwtFailure !== undefined) {
+        this.record(null, method, path, route.prefix, 401, "jwt_rejected");
+        return jwtErrorResponse(jwtFailure);
+      }
+      const wrongKind =
+        authMode === "jwt" ? keyPrincipal : authMode === "api-key" ? jwtPrincipal : undefined;
+      if (wrongKind !== undefined) {
+        this.touchUsage(wrongKind).totalRequests += 1;
+        this.record(wrongKind, method, path, route.prefix, 401, "unauthorized");
+      } else {
+        this.record(null, method, path, route.prefix, 401, "unauthorized");
+      }
+      if (authMode === "jwt") {
+        return errorResponse(
+          401,
+          "JWT_MISSING_TOKEN",
+          "this route requires a JWT bearer token",
+          { "www-authenticate": 'Bearer realm="api-gateway"' },
+        );
+      }
+      return errorResponse(
+        401,
+        "UNAUTHORIZED",
+        authMode === "api-key"
+          ? "missing or invalid API key"
+          : "missing or invalid credentials",
+      );
+    }
+    const usage = this.touchUsage(principal);
+    usage.totalRequests += 1;
+    // Downstream enforcement keys on the principal id/tenant for both
+    // tracks; `key` is that principal.
+    const key = principal;
+
+    // 3. JWT identity binding: the tenant claim must name a declared
+    //    tenant (an unknown tenant never silently bills `default`),
+    //    and the token's scopes must cover the route's requiredScopes.
+    if (principal.kind === "jwt") {
+      if (!this.quotas.has(principal.tenantId)) {
+        usage.forbidden += 1;
+        this.record(principal, method, path, route.prefix, 403, "jwt_unknown_tenant");
+        return errorResponse(
+          403,
+          "JWT_UNKNOWN_TENANT",
+          `token tenant "${principal.tenantId}" is not a declared tenant`,
+          { "x-gateway-route": route.prefix },
+        );
+      }
+      if (route.requiredScopes !== undefined) {
+        const granted = new Set(principal.identity!.scopes);
+        const missing = route.requiredScopes.filter((s) => !granted.has(s));
+        if (missing.length > 0) {
+          usage.scopeRejections += 1;
+          this.record(principal, method, path, route.prefix, 403, "insufficient_scope");
+          return {
+            status: 403,
+            headers: {
+              "content-type": "application/json",
+              "www-authenticate": `Bearer realm="api-gateway", error="insufficient_scope", scope="${route.requiredScopes.join(" ")}"`,
+              "x-gateway-route": route.prefix,
+            },
+            body: JSON.stringify({
+              error: {
+                code: "INSUFFICIENT_SCOPE",
+                message: `token is missing required scope(s): ${missing.join(", ")}`,
+                requiredScopes: [...route.requiredScopes],
+                missingScopes: missing,
+              },
+            }),
+          };
+        }
+      }
+    }
+
+    // 4. Ban check (principal-wide, before method/permission).
+    const ban = this.activeBan(key.id);
+    if (ban !== undefined) {
+      usage.bannedRejections += 1;
+      this.record(key, method, path, route.prefix, 403, "banned");
+      return bannedResponse(ban, this.now());
+    }
+
+    // 5. Method allowlist, then per-key route permission (API-key
+    //    track; JWT callers are authorized by the scope gate above).
     if (
       route.methods !== undefined &&
       !route.methods.some((m) => m.toUpperCase() === method)
     ) {
-      this.record(key.id, key.tenantId, method, path, route.prefix, 405, "method_not_allowed");
+      this.record(key, method, path, route.prefix, 405, "method_not_allowed");
       return errorResponse(
         405,
         "METHOD_NOT_ALLOWED",
@@ -1017,11 +1321,13 @@ export class ApiGateway {
         { allow: route.methods.map((m) => m.toUpperCase()).join(", ") },
       );
     }
-
-    // 5. Per-key route permission.
-    if (!key.allowedPrefixes.includes("*") && !key.allowedPrefixes.includes(route.prefix)) {
-      if (usage !== undefined) usage.forbidden += 1;
-      this.record(key.id, key.tenantId, method, path, route.prefix, 403, "forbidden");
+    if (
+      principal.keyRecord !== undefined &&
+      !principal.keyRecord.allowedPrefixes.includes("*") &&
+      !principal.keyRecord.allowedPrefixes.includes(route.prefix)
+    ) {
+      usage.forbidden += 1;
+      this.record(key, method, path, route.prefix, 403, "forbidden");
       return errorResponse(
         403,
         "FORBIDDEN_ROUTE",
@@ -1049,7 +1355,7 @@ export class ApiGateway {
     const presentedIdemKey = headers["idempotency-key"];
     if (idemPolicy !== undefined && idemStore !== undefined && presentedIdemKey !== undefined) {
       if (presentedIdemKey.length === 0 || presentedIdemKey.length > 255) {
-        this.record(key.id, key.tenantId, method, path, route.prefix, 400, "idempotency_invalid_key");
+        this.record(key, method, path, route.prefix, 400, "idempotency_invalid_key");
         return errorResponse(
           400,
           "INVALID_IDEMPOTENCY_KEY",
@@ -1067,7 +1373,7 @@ export class ApiGateway {
       );
       if (lookup.kind === "replay") {
         if (usage !== undefined) usage.idempotentReplays += 1;
-        this.record(key.id, key.tenantId, method, path, route.prefix, lookup.response.status, "idempotent_replay");
+        this.record(key, method, path, route.prefix, lookup.response.status, "idempotent_replay");
         return {
           status: lookup.response.status,
           headers: {
@@ -1080,7 +1386,7 @@ export class ApiGateway {
       }
       if (lookup.kind === "conflict") {
         if (usage !== undefined) usage.idempotencyConflicts += 1;
-        this.record(key.id, key.tenantId, method, path, route.prefix, 422, "idempotency_conflict");
+        this.record(key, method, path, route.prefix, 422, "idempotency_conflict");
         return errorResponse(
           422,
           "IDEMPOTENCY_KEY_REUSED",
@@ -1089,7 +1395,7 @@ export class ApiGateway {
         );
       }
       if (lookup.kind === "in-progress") {
-        this.record(key.id, key.tenantId, method, path, route.prefix, 409, "idempotency_in_progress");
+        this.record(key, method, path, route.prefix, 409, "idempotency_in_progress");
         return errorResponse(
           409,
           "IDEMPOTENCY_IN_PROGRESS",
@@ -1108,7 +1414,7 @@ export class ApiGateway {
       if (violations.length > 0) {
         releaseIdem();
         if (usage !== undefined) usage.schemaViolations += 1;
-        this.record(key.id, key.tenantId, method, path, route.prefix, 422, "schema_violation");
+        this.record(key, method, path, route.prefix, 422, "schema_violation");
         return {
           status: 422,
           headers: { "content-type": "application/json", "x-gateway-route": route.prefix },
@@ -1135,7 +1441,7 @@ export class ApiGateway {
         `${state.attempts.length} authorized attempts within ${this.abuse.windowMs}ms (limit ${this.abuse.burstLimit})`,
       );
       if (usage !== undefined) usage.bannedRejections += 1;
-      this.record(key.id, key.tenantId, method, path, route.prefix, 403, "banned");
+      this.record(key, method, path, route.prefix, 403, "banned");
       return bannedResponse(created, this.now());
     }
 
@@ -1154,7 +1460,7 @@ export class ApiGateway {
         1,
         Math.ceil(((snap.resetAt ?? this.now()) - this.now()) / 1000),
       );
-      this.record(key.id, key.tenantId, method, path, route.prefix, 429, "quota_exceeded");
+      this.record(key, method, path, route.prefix, 429, "quota_exceeded");
       return {
         status: 429,
         headers: {
@@ -1191,7 +1497,7 @@ export class ApiGateway {
         if (usage !== undefined) usage.circuitOpenRejections += 1;
         const snap = breaker.snapshot(this.now());
         const retryAfterSeconds = Math.max(1, Math.ceil(snap.cooldownRemainingMs / 1000));
-        this.record(key.id, key.tenantId, method, path, route.prefix, 503, "circuit_open");
+        this.record(key, method, path, route.prefix, 503, "circuit_open");
         return errorResponse(
           503,
           "CIRCUIT_OPEN",
@@ -1220,7 +1526,7 @@ export class ApiGateway {
       releaseIdem();
       if (probe) breaker?.releaseProbe();
       if (usage !== undefined) usage.rateLimited += 1;
-      this.record(key.id, key.tenantId, method, path, route.prefix, 429, "rate_limited");
+      this.record(key, method, path, route.prefix, 429, "rate_limited");
       return errorResponse(429, "RATE_LIMITED", "rate limit exceeded", {
         ...rateHeaders,
         "retry-after": String(bucket.retryAfterSeconds),
@@ -1256,6 +1562,10 @@ export class ApiGateway {
         body,
         keyId: key.id,
         tenantId: key.tenantId,
+        authType: key.kind,
+        ...(key.identity?.subject !== undefined
+          ? { subject: key.identity.subject, scopes: [...key.identity.scopes] }
+          : {}),
       });
       const failed = outcome.kind !== "response" || outcome.response.status >= 500;
       if (!failed || !mayRetry || attempts > maxRetries) break;
@@ -1282,7 +1592,7 @@ export class ApiGateway {
       }
       breaker?.recordOutcome(this.now(), true, probe);
       this.recordOutcome(key.id, true);
-      this.record(key.id, key.tenantId, method, path, route.prefix, 504, "upstream_timeout");
+      this.record(key, method, path, route.prefix, 504, "upstream_timeout");
       return errorResponse(504, "UPSTREAM_TIMEOUT", "upstream request timed out", {
         ...rateHeaders,
         ...circuitHeadersNow(),
@@ -1296,7 +1606,7 @@ export class ApiGateway {
       }
       breaker?.recordOutcome(this.now(), true, probe);
       this.recordOutcome(key.id, true);
-      this.record(key.id, key.tenantId, method, path, route.prefix, 502, "upstream_error");
+      this.record(key, method, path, route.prefix, 502, "upstream_error");
       return errorResponse(502, "UPSTREAM_ERROR", "upstream request failed", {
         ...rateHeaders,
         ...circuitHeadersNow(),
@@ -1312,7 +1622,7 @@ export class ApiGateway {
     }
     breaker?.recordOutcome(this.now(), isError, probe);
     this.recordOutcome(key.id, isError);
-    this.record(key.id, key.tenantId, method, path, route.prefix, status, "proxied");
+    this.record(key, method, path, route.prefix, status, "proxied");
     // Idempotency settlement: an upstream answer below 500 is the
     // operation's result and is stored for replay; a 5xx is a failed
     // attempt, so the key is released and a retry may re-execute.
@@ -1466,9 +1776,45 @@ export class ApiGateway {
     }
   }
 
+  /**
+   * Metering counters for a principal, created on first sight. API
+   * keys get theirs at creation; JWT principals (`jwt:<sub>`) appear
+   * when their first token verifies.
+   */
+  private touchUsage(principal: Principal): KeyUsage {
+    let usage = this.usage.get(principal.id);
+    if (usage === undefined) {
+      usage = {
+        keyId: principal.id,
+        label: principal.identity?.subject ?? principal.keyRecord?.label ?? "",
+        tenantId: principal.tenantId,
+        authType: principal.kind,
+        totalRequests: 0,
+        proxied: 0,
+        rateLimited: 0,
+        forbidden: 0,
+        bannedRejections: 0,
+        upstreamErrors: 0,
+        circuitOpenRejections: 0,
+        upstreamRetries: 0,
+        upstreamTimeouts: 0,
+        schemaViolations: 0,
+        idempotentReplays: 0,
+        idempotencyConflicts: 0,
+        quotaRejections: 0,
+        scopeRejections: 0,
+      };
+      this.usage.set(principal.id, usage);
+    }
+    // A JWT subject's tenant claim can change between tokens; the
+    // counter set reflects the latest binding (log entries carry the
+    // per-request tenant).
+    usage.tenantId = principal.tenantId;
+    return usage;
+  }
+
   private record(
-    keyId: string | null,
-    tenantId: string | null,
+    principal: Principal | null,
     method: string,
     path: string,
     route: string | null,
@@ -1477,8 +1823,9 @@ export class ApiGateway {
   ): void {
     const entry: UsageLogEntry = {
       ts: this.now(),
-      keyId,
-      tenantId,
+      keyId: principal?.id ?? null,
+      tenantId: principal?.tenantId ?? null,
+      authType: principal?.kind ?? null,
       method,
       path,
       route,
@@ -1633,6 +1980,27 @@ function validateRequestBody(body: string, schema: JsonSchema): SchemaViolation[
   return validateAgainstSchema(parsed, schema);
 }
 
+/**
+ * Extract the token from an `Authorization: Bearer <token>` header.
+ * Returns undefined when the header is absent or uses another scheme
+ * (not this gateway's credential to judge); a Bearer scheme with an
+ * empty token returns "" so it fails verification as malformed rather
+ * than looking like no credential at all.
+ */
+function parseBearerToken(authorization: string | undefined): string | undefined {
+  if (authorization === undefined) return undefined;
+  const match = /^Bearer(?:\s+(.*))?$/i.exec(authorization.trim());
+  if (match === null) return undefined;
+  return (match[1] ?? "").trim();
+}
+
+/** RFC 6750 invalid_token response for a presented-but-invalid JWT. */
+function jwtErrorResponse(failure: { code: string; message: string }): GatewayResponse {
+  return errorResponse(401, failure.code, failure.message, {
+    "www-authenticate": 'Bearer realm="api-gateway", error="invalid_token"',
+  });
+}
+
 function normalizeHeaders(
   headers: Record<string, string | string[] | undefined> | undefined,
 ): Record<string, string> {
@@ -1677,7 +2045,7 @@ function bannedResponse(ban: Ban, nowMs: number): GatewayResponse {
     body: JSON.stringify({
       error: {
         code: "KEY_BANNED",
-        message: `key ${ban.keyId} is temporarily banned (${ban.reason})`,
+        message: `${ban.keyId} is temporarily banned (${ban.reason})`,
       },
       ban: { ...ban, retryAfterSeconds },
     }),

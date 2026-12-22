@@ -1,8 +1,8 @@
 # api-gateway-ts
 
-A zero-runtime-dependency API gateway in TypeScript (Node ≥ 20): a route-table reverse-proxy core with hashed API-key auth, per-key+route token-bucket rate limiting, multi-tenant usage quotas, usage metering with a JSONL log, abuse detection that temporarily bans misbehaving keys, opt-in per-route upstream resilience (circuit breaker, timeouts, bounded retries), and per-route JSON request schemas that are both enforced before forwarding and emitted into a generated OpenAPI 3.1 document.
+A zero-runtime-dependency API gateway in TypeScript (Node ≥ 20): a route-table reverse-proxy core with dual-track auth (hashed API keys for server integrations, OAuth 2.0 JWT bearer tokens with JWKS key selection and per-route scope gates for user-context requests), per-caller+route token-bucket rate limiting, multi-tenant usage quotas, usage metering with a JSONL log, abuse detection that temporarily bans misbehaving callers, opt-in per-route upstream resilience (circuit breaker, timeouts, bounded retries), and per-route JSON request schemas that are both enforced before forwarding and emitted into a generated OpenAPI 3.1 document.
 
-Built to be read as much as run: every decision path is pinned by tests (106 tests, all passing), the clock, sleep, and jitter randomness are injectable so rate-limit, quota-window, ban, breaker, and backoff math are all tested deterministically, and the HTTP layer is a thin `node:http` adapter over the same core.
+Built to be read as much as run: every decision path is pinned by tests (126 tests, all passing), the clock, sleep, and jitter randomness are injectable so rate-limit, quota-window, ban, breaker, backoff, and token-expiry math are all tested deterministically, and the HTTP layer is a thin `node:http` adapter over the same core.
 
 ## Quickstart
 
@@ -17,8 +17,8 @@ npm start       # HTTP server on :8787 with an echo upstream and a demo key
 
 ```mermaid
 flowchart LR
-  C[Client] -->|"x-api-key"| G[ApiGateway.handle]
-  G --> A{Auth: hashed key<br/>+ route permission}
+  C[Client] -->|"x-api-key / Bearer JWT"| G[ApiGateway.handle]
+  G --> A{Auth: hashed key or JWT<br/>+ scope / route permission}
   A --> B{Ban check}
   B --> S{Request schema<br/>per route}
   S --> Q{Tenant quota<br/>per window}
@@ -29,7 +29,7 @@ flowchart LR
   AD[Admin] -->|"x-admin-key"| G
 ```
 
-Every request walks the same decision chain, in this order: **authenticate → ban check → route match → method allowlist → route permission → idempotency-key dedupe → request-schema validation → burst heuristic → tenant quota → circuit breaker → token bucket → upstream (with timeout/retries)**. Each step either rejects with a named error code or passes the request along, and every decision is written to the usage log. The quota check sits before both so an over-quota tenant gets its own named `429 QUOTA_EXCEEDED` without spending a probe slot or a token, the breaker sits before the token bucket so fast-fails never consume a client's tokens, schema validation sits before both so a malformed body never consumes a token, a half-open probe slot, or an upstream call, and dedupe sits before all three so a replayed response consumes nothing at all.
+Every request walks the same decision chain, in this order: **route match + credential authentication → auth-mode gate → JWT tenant/scope gate → ban check → method allowlist → route permission → idempotency-key dedupe → request-schema validation → burst heuristic → tenant quota → circuit breaker → token bucket → upstream (with timeout/retries)**. Routing comes first because the auth mode is per-route, but rejection precedence still protects the route table: without a valid credential an unknown path is `401`, never `404`. Each step either rejects with a named error code or passes the request along, and every decision is written to the usage log. The quota check sits before both so an over-quota tenant gets its own named `429 QUOTA_EXCEEDED` without spending a probe slot or a token, the breaker sits before the token bucket so fast-fails never consume a client's tokens, schema validation sits before both so a malformed body never consumes a token, a half-open probe slot, or an upstream call, and dedupe sits before all three so a replayed response consumes nothing at all.
 
 ## Routing
 
@@ -59,6 +59,42 @@ const { apiKey } = gateway.createKey({ label: "ci", allowedPrefixes: ["/api"] })
 ```bash
 curl -H "x-api-key: gwk_..." http://localhost:8787/api/users
 ```
+
+## JWT bearer auth
+
+Real developer platforms run two auth tracks: API keys for server-side integrations, JWT bearer tokens for user-context requests. A route declares its track with `auth`: `"api-key"` (default), `"jwt"`, or `"either"` (whichever credential verifies; when both do, the API-key identity wins so dual-credential clients keep their metering). An invalid credential of the other kind never poisons a valid one. Verification keys and claim policy live in `GatewayOptions.jwt`:
+
+```ts
+const gateway = new ApiGateway({
+  routes: [
+    { prefix: "/api", upstream: "api" }, // API-key track (default)
+    { prefix: "/me", upstream: "api", auth: "jwt", requiredScopes: ["profile:read"] },
+    { prefix: "/both", upstream: "api", auth: "either", requiredScopes: ["profile:read"] },
+  ],
+  upstreams: { api },
+  jwt: {
+    // HS256 secrets by kid (or one kid-less default secret string)…
+    secrets: { "hs-2026-01": process.env.JWT_SECRET! },
+    // …and/or an injected JWKS document: oct keys verify HS256,
+    // RSA keys verify RS256, selected by the token's kid.
+    jwks: { keys: [/* JWKs as your IdP publishes them */] },
+    issuer: "https://issuer.example",
+    audience: "api-gateway",
+    clockToleranceSec: 30,
+  },
+});
+```
+
+```bash
+curl -H "Authorization: Bearer eyJhbGciOi..." http://localhost:8787/me/profile
+```
+
+- **Algorithms and keys.** Only `HS256` and `RS256` verify; `none` and everything else is `401 JWT_ALG_NOT_ALLOWED`. The token's `kid` selects the key and an unknown `kid` fails closed (`JWT_UNKNOWN_KID`); a kid-less token verifies only against a kid-less default secret or the sole configured key of its kind, so rotation never makes selection ambiguous. A key's kind is fixed at configuration time, so the classic algorithm-confusion attack — an `HS256` token naming an RSA key's `kid`, HMAC-signed with the public key bytes — is refused as `JWT_ALG_NOT_ALLOWED` before any HMAC check. Weak key material fails at construction: HS256 secrets under 32 bytes, RSA moduli under 2048 bits, duplicate `kid`s, non-signing (`use: "enc"`) or unsupported key types are all `GatewayConfigError`s. Declaring a JWT route without `jwt` config (or configuring `jwt` with no JWT route) is likewise a construction error, so the track can never be silently off.
+- **Claims, checked only after the signature verifies.** `exp` is required by default (`requireExp: false` opts out) and a token is expired once `now >= exp + clockToleranceSec`; `nbf` is honored symmetrically (`JWT_EXPIRED` / `JWT_NOT_YET_VALID`). `iss` and `aud` must match the configured allowlists (`JWT_ISSUER_MISMATCH` / `JWT_AUDIENCE_MISMATCH`; `aud` may be a string or array). Malformed tokens and bad signatures get `JWT_MALFORMED` / `JWT_BAD_SIGNATURE`, and every JWT `401` carries an RFC 6750 `WWW-Authenticate: Bearer … error="invalid_token"` header; a missing token on a JWT route is `401 JWT_MISSING_TOKEN`. Tokens must carry `sub` (`JWT_MISSING_SUBJECT` otherwise): it is the caller's stable principal.
+- **Scope gate.** `requiredScopes` lists scopes the token's scope claim (`scope` by default, space-delimited or string array; `scopeClaim: "scp"` for providers that emit that shape) must fully cover. Insufficient scope is `403 INSUFFICIENT_SCOPE` naming the required and missing scopes, with the RFC 6750 `insufficient_scope` challenge. On an `"either"` route, API-key callers are authorized by route-prefix permission instead and are not scope-gated.
+- **Identity plumbing.** A JWT caller meters, rate-limits, bans, dedupes, and bills under the principal id `jwt:<sub>` alongside API keys, with `authType: "jwt"` on usage counters and log entries (rejected tokens log outcome `jwt_rejected`, unattributed — an unverified `sub` is never trusted). The tenant claim (`tenant_id` by default, `tenantClaim` to rename) binds quota attribution and must name a declared tenant (`403 JWT_UNKNOWN_TENANT` — an unknown tenant never silently bills `default`); absent means `default`. The upstream handler sees `req.authType`, `req.subject`, and `req.scopes`. The generated OpenAPI document declares a `BearerAuth` scheme and per-route security (with required scopes) from the same route table.
+
+Worked example (as the demo runs it): `GET /me/profile` with no token is `401 JWT_MISSING_TOKEN`; a token with `profile:read` proxies and meters as `jwt:alice`; the same token with only `orders:write` is `403 INSUFFICIENT_SCOPE` naming `profile:read`; an expired token is `401 JWT_EXPIRED`.
 
 ## Rate limiting
 
@@ -122,7 +158,7 @@ curl -H "x-api-key: gwk_..." -d '{"customerId":"bob","total":-5}' http://localho
 
 The supported subset is `type` (single or union), `enum`, `properties`, `required`, `additionalProperties` (boolean or schema), `items`, `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`/`multipleOf`, `minLength`/`maxLength`/`pattern`, `minItems`/`maxItems`, `minProperties`/`maxProperties`, plus the annotations `title`, `description`, `format`, and `examples`. This is deliberately not the full JSON Schema draft 2020-12: composition keywords (`allOf`/`anyOf`/`oneOf`/`$ref`) are not supported, `format` is annotation-only (published for SDK generators, never enforced), and unknown keywords fail closed at gateway construction so a typo cannot silently weaken enforcement. A body that is not valid JSON is itself a violation (keyword `json`), so configure schemas on body-carrying routes. Schema rejections are counted per key as `schemaViolations` and logged with outcome `schema_violation`. Routes are deep-cloned at construction: mutating a schema object afterwards changes neither enforcement nor the spec.
 
-The same route table generates the OpenAPI 3.1 document, served at `GET /openapi.json` (no API key; disable with `openApi: { enabled: false }` where the route table itself is sensitive, and set `openApi: { title, version, description }` for the `info` block) or produced in-process via `gateway.openApiDocument()` / the exported `generateOpenApi(routes, info)`. Because gateway routes are prefixes, each route yields two path items — the prefix itself (`/orders`) and its sub-path form (`/orders/{path}`, with a `path` parameter) — carrying the same operations. The `requestBody` schema of every operation is the route's `requestSchema` verbatim, so the published contract is exactly what the gateway enforces: change the schema and spec and validation move together (a test pins this). Gateway error responses are derived from each route's own configuration: `405` appears only with a method allowlist, `422` only with a schema, `503`/`504` only with resilience (and a timeout). Authentication is declared once as the `ApiKeyAuth` security scheme (`x-api-key` header) and applied to every operation; admin endpoints are operator surface and are not part of the document. A fragment of the document generated for the route above (real output, trimmed):
+The same route table generates the OpenAPI 3.1 document, served at `GET /openapi.json` (no API key; disable with `openApi: { enabled: false }` where the route table itself is sensitive, and set `openApi: { title, version, description }` for the `info` block) or produced in-process via `gateway.openApiDocument()` / the exported `generateOpenApi(routes, info)`. Because gateway routes are prefixes, each route yields two path items — the prefix itself (`/orders`) and its sub-path form (`/orders/{path}`, with a `path` parameter) — carrying the same operations. The `requestBody` schema of every operation is the route's `requestSchema` verbatim, so the published contract is exactly what the gateway enforces: change the schema and spec and validation move together (a test pins this). Gateway error responses are derived from each route's own configuration: `405` appears only with a method allowlist, `422` only with a schema, `503`/`504` only with resilience (and a timeout). Authentication is declared as the `ApiKeyAuth` security scheme (`x-api-key` header) plus, when any route accepts JWTs, a `BearerAuth` scheme; each operation's security requirement follows its route's `auth` mode and `requiredScopes` (an `"either"` route declares both as alternatives). Admin endpoints are operator surface and are not part of the document. A fragment of the document generated for the route above (real output, trimmed):
 
 ```json
 {
@@ -210,7 +246,7 @@ Breaker state is operator-visible: `gateway.circuitStates()` / `GET /admin/circu
 
 ## Usage metering
 
-Per-key counters track every attributed decision — `totalRequests`, `proxied`, `rateLimited`, `forbidden`, `bannedRejections`, `upstreamErrors`, plus the resilience counters `circuitOpenRejections`, `upstreamRetries`, `upstreamTimeouts`, the contract counter `schemaViolations`, and the quota counter `quotaRejections` (each counter set also carries the key's `tenantId`) — and each decision appends one JSONL entry (`ts`, `keyId`, `tenantId`, `method`, `path`, `route`, `status`, `outcome`). Unauthenticated rejections are logged with `keyId: null` and attributed to nobody.
+Per-principal counters track every attributed decision — `totalRequests`, `proxied`, `rateLimited`, `forbidden`, `bannedRejections`, `upstreamErrors`, plus the resilience counters `circuitOpenRejections`, `upstreamRetries`, `upstreamTimeouts`, the contract counter `schemaViolations`, the quota counter `quotaRejections`, and the JWT scope counter `scopeRejections` (each counter set also carries the principal's `tenantId` and `authType`; JWT principals appear as `jwt:<sub>` on first verified token) — and each decision appends one JSONL entry (`ts`, `keyId`, `tenantId`, `authType`, `method`, `path`, `route`, `status`, `outcome`). Unauthenticated rejections are logged with `keyId: null` and attributed to nobody.
 
 ```bash
 curl -H "x-admin-key: $GATEWAY_ADMIN_KEY" http://localhost:8787/admin/usage
@@ -248,7 +284,7 @@ Enabled only when `adminKey` is configured (otherwise `/admin/*` is `404 ADMIN_D
 | `GET /admin/idempotency` | Idempotency-store counters (entries, replays, conflicts, evictions) |
 | `GET /admin/tenants` / `GET /admin/tenants/:id` | Per-tenant quota usage with per-key detail |
 
-Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `FORBIDDEN_ROUTE`, `KEY_BANNED`, `RATE_LIMITED`, `QUOTA_EXCEEDED`, `CIRCUIT_OPEN`, `NO_ROUTE`, `METHOD_NOT_ALLOWED`, `SCHEMA_VIOLATION`, `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `INVALID_IDEMPOTENCY_KEY`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `INVALID_JSON`, `VALIDATION`, `KEY_EXISTS`, `NOT_FOUND`, `ADMIN_DISABLED`. An upstream that throws becomes `502 UPSTREAM_ERROR` without leaking the internal error detail; a timed-out attempt becomes `504 UPSTREAM_TIMEOUT`.
+Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `JWT_MISSING_TOKEN`, `JWT_MALFORMED`, `JWT_ALG_NOT_ALLOWED`, `JWT_UNKNOWN_KID`, `JWT_BAD_SIGNATURE`, `JWT_EXPIRED`, `JWT_NOT_YET_VALID`, `JWT_ISSUER_MISMATCH`, `JWT_AUDIENCE_MISMATCH`, `JWT_MISSING_SUBJECT`, `JWT_UNKNOWN_TENANT`, `INSUFFICIENT_SCOPE`, `FORBIDDEN_ROUTE`, `KEY_BANNED`, `RATE_LIMITED`, `QUOTA_EXCEEDED`, `CIRCUIT_OPEN`, `NO_ROUTE`, `METHOD_NOT_ALLOWED`, `SCHEMA_VIOLATION`, `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `INVALID_IDEMPOTENCY_KEY`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `INVALID_JSON`, `VALIDATION`, `KEY_EXISTS`, `NOT_FOUND`, `ADMIN_DISABLED`. An upstream that throws becomes `502 UPSTREAM_ERROR` without leaking the internal error detail; a timed-out attempt becomes `504 UPSTREAM_TIMEOUT`.
 
 ## Honest boundaries
 
@@ -256,7 +292,7 @@ Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `FORBIDDEN
 - **Idempotency covers the gateway hop, not the upstream's own side effects.** Dedupe prevents the gateway from forwarding the same operation twice; if the first attempt executed upstream but the gateway crashed before storing the response, a retry can still double-execute. Exactly-once end to end requires the upstream to honor the key too — the gateway forwards headers unchanged, so it can.
 - **Retries assume idempotency is honest.** The gateway retries only methods that are idempotent by HTTP semantics; an upstream whose `PUT` or `DELETE` is not actually idempotent can still be replayed. Retries also do not re-check bans or rate limits between attempts.
 - **Upstreams are injected handlers**, not real network proxies. The core is transport-agnostic by design (the `node:http` adapter is ~40 lines); wiring real HTTP upstreams means writing a handler that forwards with `fetch`.
-- **Demo-grade auth shape.** Hashed keys and constant-time comparison are real, but there is no TLS, no key-rotation workflow, and no per-key scoping beyond route prefixes. See [SECURITY.md](SECURITY.md).
+- **Demo-grade auth shape.** Hashed keys, constant-time comparison, and JWT signature/claim verification are real, but there is no TLS and no API-key rotation workflow. The JWKS document is injected at construction: there is no OIDC discovery, no remote JWKS fetching or refresh, and no token revocation list, so key rotation means rebuilding the gateway with the new document and a leaked token is trusted until it expires (which is why `exp` is required by default). See [SECURITY.md](SECURITY.md).
 - **Burst counting is per authorized attempt**, including rate-limited ones — that is deliberate, so a key hammering past its bucket still trips the burst heuristic. Schema rejections are the one exception: they are decided before the burst step, so malformed-body spam is cheap to reject but does not feed the burst heuristic.
 - **The schema subset is not full JSON Schema, and the spec endpoint is public by default.** Composition keywords and `$ref` are unsupported and fail closed at construction; `format` is never enforced. `GET /openapi.json` needs no key and discloses the route table and request contracts — disable it (`openApi: { enabled: false }`) for private deployments. The generated document describes gateway behavior and declared upstream responses; it cannot verify that an upstream actually honors its declared `201`.
 

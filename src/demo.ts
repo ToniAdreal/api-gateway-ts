@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { ApiGateway, type GatewayResponse } from "./gateway.js";
 
 /**
@@ -24,6 +25,13 @@ async function main(): Promise<void> {
         prefix: "/retry",
         upstream: "retry",
         resilience: { maxRetries: 2, retryBaseDelayMs: 100 },
+      },
+      {
+        prefix: "/me",
+        upstream: "echo",
+        auth: "jwt",
+        requiredScopes: ["profile:read"],
+        summary: "Current user profile (JWT bearer, profile:read scope)",
       },
       {
         prefix: "/orders",
@@ -53,6 +61,11 @@ async function main(): Promise<void> {
       retry: () => ({ status: retrySequence.shift() ?? 200, body: "retry" }),
     },
     tenants: [{ id: "acme", label: "Acme", quota: { limit: 3, windowMs: 60_000 } }],
+    jwt: {
+      secrets: { "demo-hs-1": "demo-hs256-secret-material-0123456789abcdef" },
+      issuer: "https://issuer.example",
+      audience: "api-gateway",
+    },
     adminKey: "demo-admin-key",
     abuse: { windowMs: 10_000, burstLimit: 6, banDurationMs: 30_000 },
     now: () => nowMs,
@@ -189,6 +202,40 @@ async function main(): Promise<void> {
   console.log("-- fake clock advanced to the quota reset instant: new window --");
   await call("key-c   ", "/billing/invoices", keyC.apiKey);
   console.log(`tenant usage: ${JSON.stringify(gateway.tenantUsageFor("acme"))}`);
+
+  console.log("== jwt bearer: /me needs a token with profile:read scope ==");
+  // The gateway only verifies; minting here with node:crypto shows the
+  // wire format an identity provider would produce.
+  const mintToken = (claims: Record<string, unknown>): string => {
+    const b64url = (v: string): string => Buffer.from(v).toString("base64url");
+    const signingInput = `${b64url(JSON.stringify({ alg: "HS256", typ: "JWT", kid: "demo-hs-1" }))}.${b64url(JSON.stringify(claims))}`;
+    const signature = createHmac("sha256", "demo-hs256-secret-material-0123456789abcdef")
+      .update(signingInput)
+      .digest();
+    return `${signingInput}.${signature.toString("base64url")}`;
+  };
+  const nowSec = Math.floor(nowMs / 1000);
+  const aliceClaims = {
+    sub: "alice",
+    iss: "https://issuer.example",
+    aud: "api-gateway",
+    exp: nowSec + 3600,
+    scope: "profile:read",
+    tenant_id: "acme",
+  };
+  const callMe = async (label: string, token?: string): Promise<void> => {
+    const res = await gateway.handle({
+      method: "GET",
+      path: "/me/profile",
+      headers: token === undefined ? {} : { authorization: `Bearer ${token}` },
+    });
+    console.log(`${label} GET /me/profile -> ${res.status} ${res.body}`);
+  };
+  await callMe("no-token");
+  await callMe("alice   ", mintToken(aliceClaims));
+  await callMe("no-scope", mintToken({ ...aliceClaims, scope: "orders:write" }));
+  await callMe("expired ", mintToken({ ...aliceClaims, exp: nowSec - 10 }));
+  console.log(`jwt usage: ${JSON.stringify(gateway.usageFor("jwt:alice"))}`);
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({
