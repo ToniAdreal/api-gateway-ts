@@ -44,7 +44,28 @@ import {
   type JwtIdentity,
   type ResolvedJwtConfig,
 } from "./jwt.js";
+import {
+  DeprecationConfigError,
+  deprecationHeaders,
+  resolveRouteVersion,
+  routeVersionSnapshot,
+  routeVersionState,
+  type ResolvedRouteVersion,
+  type RouteVersionConfig,
+  type RouteVersionSnapshot,
+} from "./deprecation.js";
 
+export {
+  DeprecationConfigError,
+  deprecationHeaders,
+  resolveRouteVersion,
+  routeVersionSnapshot,
+  routeVersionState,
+  type ResolvedRouteVersion,
+  type RouteVersionConfig,
+  type RouteVersionSnapshot,
+  type RouteVersionState,
+} from "./deprecation.js";
 export {
   assertValidJsonSchema,
   generateOpenApi,
@@ -283,6 +304,16 @@ export interface RouteConfig {
    * never deduped. See `idempotency.ts` for the exact semantics.
    */
   idempotency?: IdempotencyConfig;
+  /**
+   * Optional API version lifecycle for this route: the version it
+   * serves, when it became deprecated, when it is removed (sunset),
+   * and the successor path callers should migrate to. Deprecated
+   * routes proxy with RFC 9745/8594 `Deprecation`/`Sunset`/`Link`
+   * headers and count calls per principal; at/after the sunset
+   * instant requests are rejected `410 VERSION_SUNSET`. See
+   * `deprecation.ts`.
+   */
+  version?: RouteVersionConfig;
   /** OpenAPI operation summary. Defaults to a generated per-method line. */
   summary?: string;
   /** OpenAPI operation description. */
@@ -409,6 +440,10 @@ export interface KeyUsage {
   quotaRejections: number;
   /** Requests rejected by a route `requiredScopes` gate (JWT callers). */
   scopeRejections: number;
+  /** Authorized calls to routes in their deprecation window. */
+  deprecatedCalls: number;
+  /** Calls rejected `410 VERSION_SUNSET` after a route's removal. */
+  sunsetRejections: number;
 }
 
 /** Circuit-breaker state for one route, as exposed to operators. */
@@ -626,6 +661,8 @@ export class ApiGateway {
   /** One dedupe store per enabled route, so each route's bound is exact. */
   private readonly idempotencyStores = new Map<string, IdempotencyStore>();
   private readonly quotas: TenantQuotaTracker;
+  /** Resolved version lifecycle per route prefix; absent = current. */
+  private readonly versionByRoute = new Map<string, ResolvedRouteVersion>();
   /** Resolved JWT verifier config; absent when no route accepts JWTs. */
   private readonly jwt: ResolvedJwtConfig | undefined;
 
@@ -724,6 +761,19 @@ export class ApiGateway {
         this.resilienceByRoute.set(route.prefix, cfg);
         this.breakers.set(route.prefix, new CircuitBreaker(cfg));
       }
+      if (route.version !== undefined) {
+        try {
+          this.versionByRoute.set(
+            route.prefix,
+            resolveRouteVersion(route.version, `route ${route.prefix} version`),
+          );
+        } catch (err) {
+          if (err instanceof DeprecationConfigError) {
+            throw new GatewayConfigError(err.message);
+          }
+          throw err;
+        }
+      }
       if (route.idempotency !== undefined || options.idempotency !== undefined) {
         const resolved = resolveIdempotency(
           options.idempotency,
@@ -767,6 +817,7 @@ export class ApiGateway {
       ...(route.rateLimit !== undefined ? { rateLimit: { ...route.rateLimit } } : {}),
       ...(route.resilience !== undefined ? { resilience: { ...route.resilience } } : {}),
       ...(route.idempotency !== undefined ? { idempotency: { ...route.idempotency } } : {}),
+      ...(route.version !== undefined ? { version: { ...route.version } } : {}),
       ...(route.requestSchema !== undefined
         ? { requestSchema: structuredClone(route.requestSchema) }
         : {}),
@@ -892,6 +943,8 @@ export class ApiGateway {
       idempotencyConflicts: 0,
       quotaRejections: 0,
       scopeRejections: 0,
+      deprecatedCalls: 0,
+      sunsetRejections: 0,
     });
     return {
       id,
@@ -1078,6 +1131,24 @@ export class ApiGateway {
    * before forwarding. Also served at `GET /openapi.json` unless
    * disabled via `openApi: { enabled: false }`.
    */
+  /**
+   * Lifecycle state of every route that declares a `version`, judged
+   * against the gateway clock now: which versions are deprecated,
+   * which have sunset, and where callers should migrate. Routes
+   * without a declaration are current by definition and omitted.
+   */
+  versionStates(): RouteVersionSnapshot[] {
+    const nowMs = this.now();
+    const out: RouteVersionSnapshot[] = [];
+    for (const route of this.routes) {
+      const resolved = this.versionByRoute.get(route.prefix);
+      if (resolved !== undefined) {
+        out.push(routeVersionSnapshot(route.prefix, resolved, nowMs));
+      }
+    }
+    return out;
+  }
+
   openApiDocument(): OpenApiDocument {
     // generateOpenApi keys 503/504 off the route's resilience presence;
     // hand it the resolved policy so gateway-level resilience (which
@@ -1335,6 +1406,54 @@ export class ApiGateway {
       );
     }
 
+    // 5b. Version lifecycle gate. Judged after authentication and
+    //    route permission (an unauthenticated caller learns nothing
+    //    about the route table's versions) and before idempotency
+    //    replay, schema, quota, breaker, and bucket: a sunset version
+    //    is gone, so even a stored idempotent response is not
+    //    replayed and the rejection consumes nothing. A deprecated
+    //    version still proxies; its lifecycle headers ride every
+    //    response from here on and the call counts against the
+    //    principal, whatever the downstream outcome.
+    const routeVersion = this.versionByRoute.get(route.prefix);
+    let versionHeaders: Record<string, string> = {};
+    if (routeVersion !== undefined) {
+      const state = routeVersionState(routeVersion, this.now());
+      if (state === "sunset") {
+        usage.sunsetRejections += 1;
+        this.record(key, method, path, route.prefix, 410, "version_sunset");
+        return {
+          status: 410,
+          headers: {
+            "content-type": "application/json",
+            ...deprecationHeaders(routeVersion),
+            "x-gateway-route": route.prefix,
+          },
+          body: JSON.stringify({
+            error: {
+              code: "VERSION_SUNSET",
+              message:
+                `API version ${routeVersion.version} on ${route.prefix} was removed` +
+                (routeVersion.successor !== undefined
+                  ? `; migrate to ${routeVersion.successor}`
+                  : ""),
+              version: routeVersion.version,
+              ...(routeVersion.sunsetAtMs !== undefined
+                ? { sunsetAt: new Date(routeVersion.sunsetAtMs).toISOString() }
+                : {}),
+              ...(routeVersion.successor !== undefined
+                ? { successor: routeVersion.successor }
+                : {}),
+            },
+          }),
+        };
+      }
+      if (state === "deprecated") {
+        usage.deprecatedCalls += 1;
+        versionHeaders = deprecationHeaders(routeVersion);
+      }
+    }
+
     // 6. Idempotency-Key dedupe (routes that opt in). Resolved before
     //    the schema contract, burst heuristic, breaker, and bucket: a
     //    replay is answered from the store without consuming any of
@@ -1360,7 +1479,7 @@ export class ApiGateway {
           400,
           "INVALID_IDEMPOTENCY_KEY",
           "Idempotency-Key must be 1-255 characters",
-          { "x-gateway-route": route.prefix },
+          { ...versionHeaders, "x-gateway-route": route.prefix },
         );
       }
       const fingerprint = requestFingerprint(method, path, body);
@@ -1378,6 +1497,7 @@ export class ApiGateway {
           status: lookup.response.status,
           headers: {
             ...lookup.response.headers,
+            ...versionHeaders,
             "idempotent-replay": "true",
             "x-gateway-route": route.prefix,
           },
@@ -1391,7 +1511,7 @@ export class ApiGateway {
           422,
           "IDEMPOTENCY_KEY_REUSED",
           "Idempotency-Key was already used with a different request",
-          { "x-gateway-route": route.prefix },
+          { ...versionHeaders, "x-gateway-route": route.prefix },
         );
       }
       if (lookup.kind === "in-progress") {
@@ -1400,7 +1520,7 @@ export class ApiGateway {
           409,
           "IDEMPOTENCY_IN_PROGRESS",
           "a request with this Idempotency-Key is still executing; retry shortly",
-          { "retry-after": "1", "x-gateway-route": route.prefix },
+          { ...versionHeaders, "retry-after": "1", "x-gateway-route": route.prefix },
         );
       }
       idemClaim = { scopeKey, fingerprint, ttlMs: idemPolicy.ttlMs };
@@ -1417,7 +1537,11 @@ export class ApiGateway {
         this.record(key, method, path, route.prefix, 422, "schema_violation");
         return {
           status: 422,
-          headers: { "content-type": "application/json", "x-gateway-route": route.prefix },
+          headers: {
+            "content-type": "application/json",
+            ...versionHeaders,
+            "x-gateway-route": route.prefix,
+          },
           body: JSON.stringify({
             error: {
               code: "SCHEMA_VIOLATION",
@@ -1442,7 +1566,7 @@ export class ApiGateway {
       );
       if (usage !== undefined) usage.bannedRejections += 1;
       this.record(key, method, path, route.prefix, 403, "banned");
-      return bannedResponse(created, this.now());
+      return bannedResponse(created, this.now(), versionHeaders);
     }
 
     // 9. Tenant quota. Checked before the breaker and the token bucket
@@ -1465,6 +1589,7 @@ export class ApiGateway {
         status: 429,
         headers: {
           "content-type": "application/json",
+          ...versionHeaders,
           ...quotaHeaders(snap),
           "retry-after": String(retryAfterSeconds),
           "x-gateway-route": route.prefix,
@@ -1505,6 +1630,7 @@ export class ApiGateway {
           {
             "retry-after": String(retryAfterSeconds),
             "x-circuit-state": snap.state,
+            ...versionHeaders,
             ...quotaHeaders(quotaCheck.snapshot),
             "x-gateway-route": route.prefix,
           },
@@ -1517,6 +1643,7 @@ export class ApiGateway {
     const limit = route.rateLimit ?? this.defaultRateLimit;
     const bucket = this.consumeToken(key.id, route.prefix, limit);
     const rateHeaders: Record<string, string> = {
+      ...versionHeaders,
       "x-ratelimit-limit": String(limit.capacity),
       "x-ratelimit-remaining": String(Math.floor(Math.max(0, bucket.tokens))),
       ...quotaHeaders(quotaCheck.snapshot),
@@ -1803,6 +1930,8 @@ export class ApiGateway {
         idempotencyConflicts: 0,
         quotaRejections: 0,
         scopeRejections: 0,
+        deprecatedCalls: 0,
+        sunsetRejections: 0,
       };
       this.usage.set(principal.id, usage);
     }
@@ -1890,6 +2019,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "idempotency" && method === "GET") {
       return jsonResponse(200, { idempotency: this.idempotencyStats() });
+    }
+    if (segments.length === 2 && segments[1] === "versions" && method === "GET") {
+      return jsonResponse(200, { versions: this.versionStates() });
     }
     if (segments.length === 2 && segments[1] === "bans" && method === "GET") {
       return jsonResponse(200, { bans: this.listBans() });
@@ -2034,12 +2166,17 @@ function errorResponse(
   };
 }
 
-function bannedResponse(ban: Ban, nowMs: number): GatewayResponse {
+function bannedResponse(
+  ban: Ban,
+  nowMs: number,
+  extraHeaders: Record<string, string> = {},
+): GatewayResponse {
   const retryAfterSeconds = Math.max(1, Math.ceil((ban.expiresAt - nowMs) / 1000));
   return {
     status: 403,
     headers: {
       "content-type": "application/json",
+      ...extraHeaders,
       "retry-after": String(retryAfterSeconds),
     },
     body: JSON.stringify({

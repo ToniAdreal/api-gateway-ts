@@ -310,6 +310,8 @@ test("usage counters are exact across outcomes", async () => {
     idempotencyConflicts: 0,
     quotaRejections: 0,
     scopeRejections: 0,
+    deprecatedCalls: 0,
+    sunsetRejections: 0,
   });
 });
 

@@ -21,6 +21,13 @@
  * spec for SDK generators but never enforced.
  */
 
+import {
+  DeprecationConfigError,
+  resolveRouteVersion,
+  type ResolvedRouteVersion,
+  type RouteVersionConfig,
+} from "./deprecation.js";
+
 export type JsonSchemaType =
   | "object"
   | "array"
@@ -521,6 +528,15 @@ export interface OpenApiRoute {
   auth?: "api-key" | "jwt" | "either";
   /** Scopes a JWT caller's token must carry on this route. */
   requiredScopes?: string[];
+  /**
+   * Version lifecycle the gateway enforces on this route. A declared
+   * `deprecatedAt` marks every operation `deprecated: true` with
+   * `x-deprecated-at`; a declared `sunsetAt` adds `x-sunset`, the
+   * `410` response, and `x-successor-version` when a successor is
+   * named — the same declaration `handle()` judges, so the spec's
+   * lifecycle surface cannot drift from enforcement.
+   */
+  version?: RouteVersionConfig;
 }
 
 export type OpenApiDocument = Record<string, unknown>;
@@ -593,6 +609,20 @@ export function generateOpenApi(
     if (route.requestSchema !== undefined) {
       assertValidJsonSchema(route.requestSchema, `route ${route.prefix} requestSchema`);
     }
+    let routeVersion: ResolvedRouteVersion | undefined;
+    if (route.version !== undefined) {
+      try {
+        routeVersion = resolveRouteVersion(
+          route.version,
+          `route ${route.prefix} version`,
+        );
+      } catch (err) {
+        if (err instanceof DeprecationConfigError) {
+          throw new SchemaConfigError(err.message);
+        }
+        throw err;
+      }
+    }
 
     const methods: string[] =
       route.methods !== undefined
@@ -659,6 +689,15 @@ export function generateOpenApi(
             "A request with this Idempotency-Key is still executing (IDEMPOTENCY_IN_PROGRESS); retry shortly to replay its stored response.",
           );
         }
+        if (routeVersion?.sunsetAtMs !== undefined) {
+          responses["410"] = errorResponse(
+            `API version ${routeVersion.version} removed at ${new Date(routeVersion.sunsetAtMs).toISOString()} (VERSION_SUNSET)${
+              routeVersion.successor !== undefined
+                ? `; migrate to ${routeVersion.successor}`
+                : ""
+            }.`,
+          );
+        }
         responses["429"] = errorResponse(
           "Rate limit exceeded (RATE_LIMITED), or tenant quota exceeded (QUOTA_EXCEEDED) when tenant quotas are configured.",
         );
@@ -691,6 +730,21 @@ export function generateOpenApi(
                 : [{ ApiKeyAuth: [] }],
         };
         if (route.description !== undefined) operation["description"] = route.description;
+        if (routeVersion !== undefined) {
+          operation["x-api-version"] = routeVersion.version;
+          if (routeVersion.deprecatedAtMs !== undefined) {
+            operation["deprecated"] = true;
+            operation["x-deprecated-at"] = new Date(
+              routeVersion.deprecatedAtMs,
+            ).toISOString();
+          }
+          if (routeVersion.sunsetAtMs !== undefined) {
+            operation["x-sunset"] = new Date(routeVersion.sunsetAtMs).toISOString();
+          }
+          if (routeVersion.successor !== undefined) {
+            operation["x-successor-version"] = routeVersion.successor;
+          }
+        }
         if (route.tags !== undefined) operation["tags"] = [...route.tags];
         const parameters: Record<string, unknown>[] = [];
         if (form.subpath) {

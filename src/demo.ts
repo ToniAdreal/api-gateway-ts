@@ -17,6 +17,18 @@ async function main(): Promise<void> {
       { prefix: "/api", upstream: "echo", rateLimit: { capacity: 3, refillPerSecond: 1 } },
       { prefix: "/billing", upstream: "echo" },
       {
+        prefix: "/v1",
+        upstream: "echo",
+        // Deprecated a day before the demo clock starts; removed
+        // 180s after it, with /api as the successor version.
+        version: {
+          version: "v1",
+          deprecatedAt: 1_699_913_600_000,
+          sunsetAt: 1_700_000_180_000,
+          successor: "/api",
+        },
+      },
+      {
         prefix: "/flaky",
         upstream: "flaky",
         resilience: { failureRateThreshold: 0.5, minSamples: 4, cooldownMs: 30_000 },
@@ -236,6 +248,17 @@ async function main(): Promise<void> {
   await callMe("no-scope", mintToken({ ...aliceClaims, scope: "orders:write" }));
   await callMe("expired ", mintToken({ ...aliceClaims, exp: nowSec - 10 }));
   console.log(`jwt usage: ${JSON.stringify(gateway.usageFor("jwt:alice"))}`);
+
+  console.log("== version lifecycle: /v1 deprecated, successor /api ==");
+  const deprecated = await call("key-b   ", "/v1/users", keyB.apiKey);
+  console.log(
+    `  deprecation=${deprecated.headers["deprecation"]} sunset=${deprecated.headers["sunset"]} link=${deprecated.headers["link"]}`,
+  );
+  console.log(`  version states: ${JSON.stringify(gateway.versionStates())}`);
+  nowMs = 1_700_000_180_000; // the exact sunset instant
+  console.log("-- fake clock at the sunset instant: /v1 is gone --");
+  await call("key-b   ", "/v1/users", keyB.apiKey);
+  console.log(`  version states: ${JSON.stringify(gateway.versionStates())}`);
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({

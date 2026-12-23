@@ -1,8 +1,8 @@
 # api-gateway-ts
 
-A zero-runtime-dependency API gateway in TypeScript (Node ≥ 20): a route-table reverse-proxy core with dual-track auth (hashed API keys for server integrations, OAuth 2.0 JWT bearer tokens with JWKS key selection and per-route scope gates for user-context requests), per-caller+route token-bucket rate limiting, multi-tenant usage quotas, usage metering with a JSONL log, abuse detection that temporarily bans misbehaving callers, opt-in per-route upstream resilience (circuit breaker, timeouts, bounded retries), and per-route JSON request schemas that are both enforced before forwarding and emitted into a generated OpenAPI 3.1 document.
+A zero-runtime-dependency API gateway in TypeScript (Node ≥ 20): a route-table reverse-proxy core with dual-track auth (hashed API keys for server integrations, OAuth 2.0 JWT bearer tokens with JWKS key selection and per-route scope gates for user-context requests), per-caller+route token-bucket rate limiting, multi-tenant usage quotas, usage metering with a JSONL log, abuse detection that temporarily bans misbehaving callers, opt-in per-route upstream resilience (circuit breaker, timeouts, bounded retries), per-route JSON request schemas that are both enforced before forwarding and emitted into a generated OpenAPI 3.1 document, and API version lifecycle governance (RFC 9745/8594 deprecation and sunset headers, per-caller deprecated-call counting, and post-sunset rejection).
 
-Built to be read as much as run: every decision path is pinned by tests (126 tests, all passing), the clock, sleep, and jitter randomness are injectable so rate-limit, quota-window, ban, breaker, backoff, and token-expiry math are all tested deterministically, and the HTTP layer is a thin `node:http` adapter over the same core.
+Built to be read as much as run: every decision path is pinned by tests (141 tests, all passing), the clock, sleep, and jitter randomness are injectable so rate-limit, quota-window, ban, breaker, backoff, and token-expiry math are all tested deterministically, and the HTTP layer is a thin `node:http` adapter over the same core.
 
 ## Quickstart
 
@@ -29,7 +29,7 @@ flowchart LR
   AD[Admin] -->|"x-admin-key"| G
 ```
 
-Every request walks the same decision chain, in this order: **route match + credential authentication → auth-mode gate → JWT tenant/scope gate → ban check → method allowlist → route permission → idempotency-key dedupe → request-schema validation → burst heuristic → tenant quota → circuit breaker → token bucket → upstream (with timeout/retries)**. Routing comes first because the auth mode is per-route, but rejection precedence still protects the route table: without a valid credential an unknown path is `401`, never `404`. Each step either rejects with a named error code or passes the request along, and every decision is written to the usage log. The quota check sits before both so an over-quota tenant gets its own named `429 QUOTA_EXCEEDED` without spending a probe slot or a token, the breaker sits before the token bucket so fast-fails never consume a client's tokens, schema validation sits before both so a malformed body never consumes a token, a half-open probe slot, or an upstream call, and dedupe sits before all three so a replayed response consumes nothing at all.
+Every request walks the same decision chain, in this order: **route match + credential authentication → auth-mode gate → JWT tenant/scope gate → ban check → method allowlist → route permission → version lifecycle gate → idempotency-key dedupe → request-schema validation → burst heuristic → tenant quota → circuit breaker → token bucket → upstream (with timeout/retries)**. Routing comes first because the auth mode is per-route, but rejection precedence still protects the route table: without a valid credential an unknown path is `401`, never `404`. Each step either rejects with a named error code or passes the request along, and every decision is written to the usage log. The quota check sits before both so an over-quota tenant gets its own named `429 QUOTA_EXCEEDED` without spending a probe slot or a token, the breaker sits before the token bucket so fast-fails never consume a client's tokens, schema validation sits before both so a malformed body never consumes a token, a half-open probe slot, or an upstream call, and dedupe sits before all three so a replayed response consumes nothing at all.
 
 ## Routing
 
@@ -46,6 +46,24 @@ const gateway = new ApiGateway({
   adminKey: process.env.GATEWAY_ADMIN_KEY,
 });
 ```
+
+## API version deprecation and sunset
+
+A route can declare the API version it serves and that version's lifecycle — when it became deprecated, when it is removed, and where callers should migrate:
+
+```ts
+{ prefix: "/api/v1", upstream: "apiV1",
+  version: { version: "v1",
+             deprecatedAt: "2026-06-01T00:00:00Z",
+             sunsetAt: "2027-01-01T00:00:00Z",
+             successor: "/api/v2" } }
+```
+
+Three states follow from the (injectable) clock. Before `deprecatedAt` the route is **current**: requests proxy with no lifecycle headers. In the **deprecated** window requests still proxy, but every response from the version gate onward — proxied answers and gateway rejections alike — carries the RFC 9745 `Deprecation` header (the deprecation instant as an SF date, `@1780272000`), the RFC 8594 `Sunset` header (the removal instant as an HTTP-date), and `Link: </api/v2>; rel="successor-version"`. Each authorized call in the window increments the caller's `deprecatedCalls` counter, so `GET /admin/usage` shows exactly who is still on the old version before it disappears. At and after `sunsetAt` the version is **gone**: requests are rejected `410 VERSION_SUNSET` with the successor named in the body, judged after authentication and route permission (an unauthenticated caller still gets `401`, never a peek at the route table's versions) and before idempotency replay, schema validation, quota, breaker, and rate limiting — a removed version consumes nothing, replays nothing, and never reaches the upstream. The exact sunset instant already rejects; both boundaries belong to the later state.
+
+Declarations fail closed at construction: an empty version label, neither instant declared, an unparseable date, a sunset before the deprecation, a successor that is neither a gateway path nor an https URL, or a misspelled key (`sunset` for `sunsetAt`) are all `GatewayConfigError`s, so a typo cannot silently mean "never removed". Instants accept ISO 8601 strings or epoch milliseconds. A sunset-only declaration sends no warning headers until removal — declare `deprecatedAt` too for the announcement window; a deprecated-only declaration never sunsets. The generated OpenAPI document reads the same declaration: deprecated operations carry `deprecated: true` with `x-deprecated-at`, plus `x-api-version`, `x-sunset`, `x-successor-version`, and the `410` response when a sunset is scheduled. `gateway.versionStates()` and `GET /admin/versions` report each versioned route's current state.
+
+Migration worked example: on 2026-06-01 `/api/v1` starts answering `200` with `Deprecation: @1780272000`, `Sunset: Fri, 01 Jan 2027 00:00:00 GMT`, and the successor link; operators watch `deprecatedCalls` per key drain as clients move to `/api/v2`; at 2027-01-01T00:00:00Z the same call returns `410 {"error":{"code":"VERSION_SUNSET","message":"API version v1 on /api/v1 was removed; migrate to /api/v2",...}}` and the upstream sees nothing. Honest boundary: this is the gateway surface — headers, counting, and the post-sunset rejection. Whether clients actually migrate before the deadline is still the caller's job; the gateway makes the deadline machine-readable and the remaining traffic visible, it cannot move anyone.
 
 ## API-key auth
 
@@ -246,7 +264,7 @@ Breaker state is operator-visible: `gateway.circuitStates()` / `GET /admin/circu
 
 ## Usage metering
 
-Per-principal counters track every attributed decision — `totalRequests`, `proxied`, `rateLimited`, `forbidden`, `bannedRejections`, `upstreamErrors`, plus the resilience counters `circuitOpenRejections`, `upstreamRetries`, `upstreamTimeouts`, the contract counter `schemaViolations`, the quota counter `quotaRejections`, and the JWT scope counter `scopeRejections` (each counter set also carries the principal's `tenantId` and `authType`; JWT principals appear as `jwt:<sub>` on first verified token) — and each decision appends one JSONL entry (`ts`, `keyId`, `tenantId`, `authType`, `method`, `path`, `route`, `status`, `outcome`). Unauthenticated rejections are logged with `keyId: null` and attributed to nobody.
+Per-principal counters track every attributed decision — `totalRequests`, `proxied`, `rateLimited`, `forbidden`, `bannedRejections`, `upstreamErrors`, plus the resilience counters `circuitOpenRejections`, `upstreamRetries`, `upstreamTimeouts`, the contract counter `schemaViolations`, the quota counter `quotaRejections`, the JWT scope counter `scopeRejections`, and the lifecycle counters `deprecatedCalls` and `sunsetRejections` (each counter set also carries the principal's `tenantId` and `authType`; JWT principals appear as `jwt:<sub>` on first verified token) — and each decision appends one JSONL entry (`ts`, `keyId`, `tenantId`, `authType`, `method`, `path`, `route`, `status`, `outcome`). Unauthenticated rejections are logged with `keyId: null` and attributed to nobody.
 
 ```bash
 curl -H "x-admin-key: $GATEWAY_ADMIN_KEY" http://localhost:8787/admin/usage
@@ -283,8 +301,9 @@ Enabled only when `adminKey` is configured (otherwise `/admin/*` is `404 ADMIN_D
 | `GET /admin/circuits` | Circuit-breaker state per resilience-enabled route |
 | `GET /admin/idempotency` | Idempotency-store counters (entries, replays, conflicts, evictions) |
 | `GET /admin/tenants` / `GET /admin/tenants/:id` | Per-tenant quota usage with per-key detail |
+| `GET /admin/versions` | Version lifecycle state per versioned route (current / deprecated / sunset) |
 
-Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `JWT_MISSING_TOKEN`, `JWT_MALFORMED`, `JWT_ALG_NOT_ALLOWED`, `JWT_UNKNOWN_KID`, `JWT_BAD_SIGNATURE`, `JWT_EXPIRED`, `JWT_NOT_YET_VALID`, `JWT_ISSUER_MISMATCH`, `JWT_AUDIENCE_MISMATCH`, `JWT_MISSING_SUBJECT`, `JWT_UNKNOWN_TENANT`, `INSUFFICIENT_SCOPE`, `FORBIDDEN_ROUTE`, `KEY_BANNED`, `RATE_LIMITED`, `QUOTA_EXCEEDED`, `CIRCUIT_OPEN`, `NO_ROUTE`, `METHOD_NOT_ALLOWED`, `SCHEMA_VIOLATION`, `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `INVALID_IDEMPOTENCY_KEY`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `INVALID_JSON`, `VALIDATION`, `KEY_EXISTS`, `NOT_FOUND`, `ADMIN_DISABLED`. An upstream that throws becomes `502 UPSTREAM_ERROR` without leaking the internal error detail; a timed-out attempt becomes `504 UPSTREAM_TIMEOUT`.
+Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `JWT_MISSING_TOKEN`, `JWT_MALFORMED`, `JWT_ALG_NOT_ALLOWED`, `JWT_UNKNOWN_KID`, `JWT_BAD_SIGNATURE`, `JWT_EXPIRED`, `JWT_NOT_YET_VALID`, `JWT_ISSUER_MISMATCH`, `JWT_AUDIENCE_MISMATCH`, `JWT_MISSING_SUBJECT`, `JWT_UNKNOWN_TENANT`, `INSUFFICIENT_SCOPE`, `FORBIDDEN_ROUTE`, `KEY_BANNED`, `RATE_LIMITED`, `QUOTA_EXCEEDED`, `CIRCUIT_OPEN`, `NO_ROUTE`, `METHOD_NOT_ALLOWED`, `SCHEMA_VIOLATION`, `IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_IN_PROGRESS`, `INVALID_IDEMPOTENCY_KEY`, `UPSTREAM_ERROR`, `UPSTREAM_TIMEOUT`, `INVALID_JSON`, `VALIDATION`, `KEY_EXISTS`, `NOT_FOUND`, `ADMIN_DISABLED`, `VERSION_SUNSET`. An upstream that throws becomes `502 UPSTREAM_ERROR` without leaking the internal error detail; a timed-out attempt becomes `504 UPSTREAM_TIMEOUT`.
 
 ## Honest boundaries
 
@@ -293,6 +312,7 @@ Errors everywhere carry a named code in `error.code`: `UNAUTHORIZED`, `JWT_MISSI
 - **Retries assume idempotency is honest.** The gateway retries only methods that are idempotent by HTTP semantics; an upstream whose `PUT` or `DELETE` is not actually idempotent can still be replayed. Retries also do not re-check bans or rate limits between attempts.
 - **Upstreams are injected handlers**, not real network proxies. The core is transport-agnostic by design (the `node:http` adapter is ~40 lines); wiring real HTTP upstreams means writing a handler that forwards with `fetch`.
 - **Demo-grade auth shape.** Hashed keys, constant-time comparison, and JWT signature/claim verification are real, but there is no TLS and no API-key rotation workflow. The JWKS document is injected at construction: there is no OIDC discovery, no remote JWKS fetching or refresh, and no token revocation list, so key rotation means rebuilding the gateway with the new document and a leaked token is trusted until it expires (which is why `exp` is required by default). See [SECURITY.md](SECURITY.md).
+- **Deprecation governance is a gateway surface, not a migration.** Headers, per-caller counting, and the post-sunset `410` are enforced exactly as declared, but clients that ignore `Deprecation`/`Sunset`/`Link` still break at the sunset instant; the counters exist so operators can find those callers before the deadline, not after.
 - **Burst counting is per authorized attempt**, including rate-limited ones — that is deliberate, so a key hammering past its bucket still trips the burst heuristic. Schema rejections are the one exception: they are decided before the burst step, so malformed-body spam is cheap to reject but does not feed the burst heuristic.
 - **The schema subset is not full JSON Schema, and the spec endpoint is public by default.** Composition keywords and `$ref` are unsupported and fail closed at construction; `format` is never enforced. `GET /openapi.json` needs no key and discloses the route table and request contracts — disable it (`openApi: { enabled: false }`) for private deployments. The generated document describes gateway behavior and declared upstream responses; it cannot verify that an upstream actually honors its declared `201`.
 
