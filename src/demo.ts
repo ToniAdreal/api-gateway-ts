@@ -17,6 +17,15 @@ async function main(): Promise<void> {
       { prefix: "/api", upstream: "echo", rateLimit: { capacity: 3, refillPerSecond: 1 } },
       { prefix: "/billing", upstream: "echo" },
       {
+        prefix: "/web",
+        upstream: "echo",
+        methods: ["GET", "POST"],
+        cors: {
+          allowedOrigins: ["https://app.example.com", "https://*.example.org"],
+          allowCredentials: true,
+        },
+      },
+      {
         prefix: "/v1",
         upstream: "echo",
         // Deprecated a day before the demo clock starts; removed
@@ -259,6 +268,38 @@ async function main(): Promise<void> {
   console.log("-- fake clock at the sunset instant: /v1 is gone --");
   await call("key-b   ", "/v1/users", keyB.apiKey);
   console.log(`  version states: ${JSON.stringify(gateway.versionStates())}`);
+
+  console.log("== cors: /web browser policy (preflight needs no key) ==");
+  const preflight = await gateway.handle({
+    method: "OPTIONS",
+    path: "/web/items",
+    headers: {
+      origin: "https://app.example.com",
+      "access-control-request-method": "POST",
+      "access-control-request-headers": "content-type, x-api-key",
+    },
+  });
+  console.log(
+    `browser   OPTIONS /web/items -> ${preflight.status} allow-origin=${preflight.headers["access-control-allow-origin"]} max-age=${preflight.headers["access-control-max-age"]}`,
+  );
+  const evilPreflight = await gateway.handle({
+    method: "OPTIONS",
+    path: "/web/items",
+    headers: {
+      origin: "https://evil.example",
+      "access-control-request-method": "POST",
+    },
+  });
+  console.log(`evil      OPTIONS /web/items -> ${evilPreflight.status} ${evilPreflight.body}`);
+  const webCall = await gateway.handle({
+    method: "GET",
+    path: "/web/items",
+    headers: { "x-api-key": keyB.apiKey, origin: "https://app.example.com" },
+  });
+  console.log(
+    `key-b     GET /web/items -> ${webCall.status} allow-origin=${webCall.headers["access-control-allow-origin"]} vary=${webCall.headers["vary"]}`,
+  );
+  console.log(`cors stats: ${JSON.stringify(gateway.corsStats())}`);
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({

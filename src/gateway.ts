@@ -45,6 +45,16 @@ import {
   type ResolvedJwtConfig,
 } from "./jwt.js";
 import {
+  CorsConfigError,
+  corsActualHeaders,
+  judgeCorsPreflight,
+  matchCorsOrigin,
+  resolveCorsPolicy,
+  type CorsConfig,
+  type CorsRouteStats,
+  type ResolvedCorsPolicy,
+} from "./cors.js";
+import {
   DeprecationConfigError,
   deprecationHeaders,
   resolveRouteVersion,
@@ -55,6 +65,20 @@ import {
   type RouteVersionSnapshot,
 } from "./deprecation.js";
 
+export {
+  CorsConfigError,
+  corsActualHeaders,
+  judgeCorsPreflight,
+  matchCorsOrigin,
+  resolveCorsPolicy,
+  DEFAULT_CORS_ALLOWED_HEADERS,
+  DEFAULT_CORS_EXPOSED_HEADERS,
+  type CorsConfig,
+  type CorsOriginPattern,
+  type CorsPreflightVerdict,
+  type CorsRouteStats,
+  type ResolvedCorsPolicy,
+} from "./cors.js";
 export {
   DeprecationConfigError,
   deprecationHeaders,
@@ -183,6 +207,12 @@ export {
  *    claim binds quota attribution. JWT callers meter, rate-limit,
  *    and ban under the principal id `jwt:<sub>`, alongside API keys.
  *    See `jwt.ts`.
+ * 10. CORS policy (opt-in per route) — browser preflights are
+ *    answered by the gateway before authentication (they carry no
+ *    credentials), actual responses from allowed origins carry
+ *    `Access-Control-Allow-Origin` + `Vary: Origin`, and unsafe
+ *    combinations (credentials with a `*` origin) fail closed at
+ *    construction. See `cors.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -314,6 +344,15 @@ export interface RouteConfig {
    * `deprecation.ts`.
    */
   version?: RouteVersionConfig;
+  /**
+   * Optional CORS policy for browser callers: origin allowlist
+   * (exact, single-label subdomain wildcard, or `*`), preflight
+   * method/header allowlists, credentials, and preflight cache
+   * lifetime. Preflights are answered before authentication and
+   * never reach the upstream; actual responses from allowed
+   * origins carry the `Access-Control-*` headers. See `cors.ts`.
+   */
+  cors?: CorsConfig;
   /** OpenAPI operation summary. Defaults to a generated per-method line. */
   summary?: string;
   /** OpenAPI operation description. */
@@ -663,6 +702,12 @@ export class ApiGateway {
   private readonly quotas: TenantQuotaTracker;
   /** Resolved version lifecycle per route prefix; absent = current. */
   private readonly versionByRoute = new Map<string, ResolvedRouteVersion>();
+  /** Resolved CORS policy per route prefix; absent = no CORS surface. */
+  private readonly corsByRoute = new Map<string, ResolvedCorsPolicy>();
+  private readonly corsCounters = new Map<
+    string,
+    { preflights: number; preflightRejections: number; originAllowed: number; originRejected: number }
+  >();
   /** Resolved JWT verifier config; absent when no route accepts JWTs. */
   private readonly jwt: ResolvedJwtConfig | undefined;
 
@@ -774,6 +819,23 @@ export class ApiGateway {
           throw err;
         }
       }
+      if (route.cors !== undefined) {
+        try {
+          this.corsByRoute.set(
+            route.prefix,
+            resolveCorsPolicy(route.cors, `route ${route.prefix} cors`, route.methods),
+          );
+        } catch (err) {
+          if (err instanceof CorsConfigError) throw new GatewayConfigError(err.message);
+          throw err;
+        }
+        this.corsCounters.set(route.prefix, {
+          preflights: 0,
+          preflightRejections: 0,
+          originAllowed: 0,
+          originRejected: 0,
+        });
+      }
       if (route.idempotency !== undefined || options.idempotency !== undefined) {
         const resolved = resolveIdempotency(
           options.idempotency,
@@ -818,6 +880,23 @@ export class ApiGateway {
       ...(route.resilience !== undefined ? { resilience: { ...route.resilience } } : {}),
       ...(route.idempotency !== undefined ? { idempotency: { ...route.idempotency } } : {}),
       ...(route.version !== undefined ? { version: { ...route.version } } : {}),
+      ...(route.cors !== undefined
+        ? {
+            cors: {
+              ...route.cors,
+              allowedOrigins: [...route.cors.allowedOrigins],
+              ...(route.cors.allowedMethods !== undefined
+                ? { allowedMethods: [...route.cors.allowedMethods] }
+                : {}),
+              ...(route.cors.allowedHeaders !== undefined
+                ? { allowedHeaders: [...route.cors.allowedHeaders] }
+                : {}),
+              ...(route.cors.exposedHeaders !== undefined
+                ? { exposedHeaders: [...route.cors.exposedHeaders] }
+                : {}),
+            },
+          }
+        : {}),
       ...(route.requestSchema !== undefined
         ? { requestSchema: structuredClone(route.requestSchema) }
         : {}),
@@ -1149,6 +1228,28 @@ export class ApiGateway {
     return out;
   }
 
+  /**
+   * CORS counters per route that declares a policy: preflights
+   * answered and rejected, and actual requests by origin verdict.
+   * Preflights are unauthenticated by design, so they meter here
+   * rather than against a principal.
+   */
+  corsStats(): CorsRouteStats[] {
+    const out: CorsRouteStats[] = [];
+    for (const route of this.routes) {
+      const policy = this.corsByRoute.get(route.prefix);
+      const counters = this.corsCounters.get(route.prefix);
+      if (policy === undefined || counters === undefined) continue;
+      out.push({
+        route: route.prefix,
+        allowedOrigins: [...policy.allowedOrigins],
+        allowCredentials: policy.allowCredentials,
+        ...counters,
+      });
+    }
+    return out;
+  }
+
   openApiDocument(): OpenApiDocument {
     // generateOpenApi keys 503/504 off the route's resilience presence;
     // hand it the resolved policy so gateway-level resilience (which
@@ -1191,7 +1292,83 @@ export class ApiGateway {
 
   // --------------------------------------------------------------- handle
 
+  /**
+   * Entry point. CORS wraps the decision chain: a preflight on a
+   * CORS route is judged and answered here (before authentication,
+   * quota, and rate limiting — browsers send preflights without
+   * credentials and they must consume nothing), and an actual
+   * response on a CORS route gets its `Access-Control-*` headers
+   * injected whatever the chain decided, so browser code can read
+   * gateway error bodies too. Admin and OpenAPI traffic is never
+   * CORS-decorated.
+   */
   async handle(req: GatewayRequest): Promise<GatewayResponse> {
+    const method = (req.method ?? "").toUpperCase();
+    const rawPath = typeof req.path === "string" && req.path.length > 0 ? req.path : "/";
+    const path = rawPath.split("?")[0] ?? "/";
+    const headers = normalizeHeaders(req.headers);
+    const isAdminOrSpec =
+      path === "/admin" || path.startsWith("/admin/") || path === "/openapi.json";
+    const route = isAdminOrSpec ? undefined : this.matchRoute(path);
+    const policy = route === undefined ? undefined : this.corsByRoute.get(route.prefix);
+    if (route !== undefined && policy !== undefined) {
+      const counters = this.corsCounters.get(route.prefix)!;
+      const origin = headers["origin"];
+      const requestMethod = headers["access-control-request-method"];
+      if (method === "OPTIONS" && origin !== undefined && requestMethod !== undefined) {
+        const verdict = judgeCorsPreflight(
+          policy,
+          origin,
+          requestMethod,
+          headers["access-control-request-headers"],
+        );
+        if (verdict.ok) {
+          counters.preflights += 1;
+          this.record(null, method, path, route.prefix, 204, "cors_preflight");
+          return { status: 204, headers: { ...verdict.headers, "content-length": "0" }, body: "" };
+        }
+        counters.preflightRejections += 1;
+        this.record(null, method, path, route.prefix, 403, "cors_preflight_rejected");
+        return errorResponse(403, verdict.code, verdict.message, {
+          vary: "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+          "x-gateway-route": route.prefix,
+        });
+      }
+      const response = await this.handleRequest(req);
+      if (origin !== undefined) {
+        if (matchCorsOrigin(policy, origin) !== undefined) counters.originAllowed += 1;
+        else counters.originRejected += 1;
+      }
+      // The gateway policy owns the CORS surface: strip any
+      // upstream-supplied Access-Control-* headers, merge Vary,
+      // then apply the policy's verdict for this origin.
+      const merged: Record<string, string> = {};
+      const varyTokens: string[] = [];
+      for (const [name, value] of Object.entries(response.headers)) {
+        const lower = name.toLowerCase();
+        if (lower.startsWith("access-control-")) continue;
+        if (lower === "vary") {
+          for (const token of value.split(",")) {
+            const trimmed = token.trim();
+            if (trimmed.length > 0 && !varyTokens.some((t) => t.toLowerCase() === trimmed.toLowerCase())) {
+              varyTokens.push(trimmed);
+            }
+          }
+          continue;
+        }
+        merged[name] = value;
+      }
+      if (!varyTokens.some((t) => t.toLowerCase() === "origin")) varyTokens.push("Origin");
+      const { vary: _policyVary, ...corsHeaders } = corsActualHeaders(policy, origin);
+      return {
+        ...response,
+        headers: { ...merged, ...corsHeaders, vary: varyTokens.join(", ") },
+      };
+    }
+    return this.handleRequest(req);
+  }
+
+  private async handleRequest(req: GatewayRequest): Promise<GatewayResponse> {
     const method = (req.method ?? "").toUpperCase();
     const rawPath = typeof req.path === "string" && req.path.length > 0 ? req.path : "/";
     const path = rawPath.split("?")[0] ?? "/";
@@ -2019,6 +2196,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "idempotency" && method === "GET") {
       return jsonResponse(200, { idempotency: this.idempotencyStats() });
+    }
+    if (segments.length === 2 && segments[1] === "cors" && method === "GET") {
+      return jsonResponse(200, { cors: this.corsStats() });
     }
     if (segments.length === 2 && segments[1] === "versions" && method === "GET") {
       return jsonResponse(200, { versions: this.versionStates() });
