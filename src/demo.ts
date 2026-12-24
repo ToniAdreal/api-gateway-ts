@@ -12,6 +12,7 @@ async function main(): Promise<void> {
   const flakySequence = [500, 500, 200, 500];
   let flakyFixed = 200;
   const retrySequence = [500, 200];
+  let catalogCalls = 0;
   const gateway = new ApiGateway({
     routes: [
       { prefix: "/api", upstream: "echo", rateLimit: { capacity: 3, refillPerSecond: 1 } },
@@ -36,6 +37,12 @@ async function main(): Promise<void> {
           sunsetAt: 1_700_000_180_000,
           successor: "/api",
         },
+      },
+      {
+        prefix: "/catalog",
+        upstream: "catalog",
+        methods: ["GET"],
+        cache: { ttlMs: 60_000, varyHeaders: ["accept-language"] },
       },
       {
         prefix: "/flaky",
@@ -80,6 +87,14 @@ async function main(): Promise<void> {
       }),
       flaky: () => ({ status: flakySequence.shift() ?? flakyFixed, body: "flaky" }),
       retry: () => ({ status: retrySequence.shift() ?? 200, body: "retry" }),
+      catalog: () => {
+        catalogCalls += 1;
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ items: ["sku-1", "sku-2"], upstreamCall: catalogCalls }),
+        };
+      },
     },
     tenants: [{ id: "acme", label: "Acme", quota: { limit: 3, windowMs: 60_000 } }],
     jwt: {
@@ -300,6 +315,33 @@ async function main(): Promise<void> {
     `key-b     GET /web/items -> ${webCall.status} allow-origin=${webCall.headers["access-control-allow-origin"]} vary=${webCall.headers["vary"]}`,
   );
   console.log(`cors stats: ${JSON.stringify(gateway.corsStats())}`);
+
+  console.log("== cache: /catalog response cache + conditional requests ==");
+  const catalogFirst = await call("key-b   ", "/catalog/items", keyB.apiKey);
+  const catalogHit = await call("key-b   ", "/catalog/items", keyB.apiKey);
+  console.log(
+    `  x-cache ${catalogFirst.headers["x-cache"]} -> ${catalogHit.headers["x-cache"]}, etag=${catalogHit.headers["etag"]?.slice(0, 18)}..., age=${catalogHit.headers["age"]}`,
+  );
+  const conditional = await gateway.handle({
+    method: "GET",
+    path: "/catalog/items",
+    headers: {
+      "x-api-key": keyB.apiKey,
+      "if-none-match": catalogHit.headers["etag"] ?? "",
+    },
+  });
+  console.log(
+    `key-b     GET /catalog/items (If-None-Match) -> ${conditional.status} body=${JSON.stringify(conditional.body)}`,
+  );
+  const privateCall = await gateway.handle({
+    method: "GET",
+    path: "/catalog/private",
+    headers: { "x-api-key": keyB.apiKey, authorization: "Bearer demo-token" },
+  });
+  console.log(
+    `key-b     GET /catalog/private (Authorization) -> ${privateCall.status} x-cache=${privateCall.headers["x-cache"]} (private responses are never stored)`,
+  );
+  console.log(`cache stats: ${JSON.stringify(gateway.cacheStats())}`);
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({

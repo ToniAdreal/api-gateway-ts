@@ -1,7 +1,7 @@
 {
   "name": "@toniadreal/api-gateway-ts",
-  "version": "0.8.0",
-  "description": "Zero-dependency TypeScript API gateway: dual-track auth (hashed API keys and OAuth 2.0 JWT bearer tokens with JWKS kid selection, HS256/RS256 verification, and per-route scope gates), per-caller+route token-bucket rate limiting, multi-tenant usage quotas with hard/soft overage policies, usage metering, abuse bans, per-route circuit breakers with timeouts and bounded retries, per-route JSON request schemas enforced before forwarding and emitted into a generated OpenAPI 3.1 document, Idempotency-Key dedupe with stored-response replay for safe POST retries, and API version lifecycle governance (RFC 9745/8594 Deprecation/Sunset headers, successor links, per-caller deprecated-call counting, post-sunset 410 rejection), and a per-route CORS policy (origin allowlists with single-label subdomain wildcards, credential rules that fail closed, gateway-answered preflights)",
+  "version": "0.9.0",
+  "description": "Zero-dependency TypeScript API gateway: dual-track auth (hashed API keys and OAuth 2.0 JWT bearer tokens with JWKS kid selection, HS256/RS256 verification, and per-route scope gates), per-caller+route token-bucket rate limiting, multi-tenant usage quotas with hard/soft overage policies, usage metering, abuse bans, per-route circuit breakers with timeouts and bounded retries, per-route JSON request schemas enforced before forwarding and emitted into a generated OpenAPI 3.1 document, Idempotency-Key dedupe with stored-response replay for safe POST retries, and API version lifecycle governance (RFC 9745/8594 Deprecation/Sunset headers, successor links, per-caller deprecated-call counting, post-sunset 410 rejection), and a per-route CORS policy (origin allowlists with single-label subdomain wildcards, credential rules that fail closed, gateway-answered preflights), and a per-route response cache with strong ETags, If-None-Match conditional requests, and private-response exclusion",
   "type": "module",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
@@ -64,7 +64,11 @@
     "cors",
     "web-security",
     "http",
-    "browser"
+    "browser",
+    "http-caching",
+    "etag",
+    "conditional-requests",
+    "cache"
   ],
   "license": "MIT",
   "repository": {

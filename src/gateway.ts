@@ -64,6 +64,18 @@ import {
   type RouteVersionConfig,
   type RouteVersionSnapshot,
 } from "./deprecation.js";
+import {
+  CacheConfigError,
+  ResponseCacheStore,
+  cacheKeyFor,
+  cacheSkipReason,
+  ifNoneMatchMatches,
+  resolveCachePolicy,
+  strongEtag,
+  type CacheConfig,
+  type CacheRouteStats,
+  type ResolvedCachePolicy,
+} from "./cache.js";
 
 export {
   CorsConfigError,
@@ -79,6 +91,20 @@ export {
   type CorsRouteStats,
   type ResolvedCorsPolicy,
 } from "./cors.js";
+export {
+  CacheConfigError,
+  ResponseCacheStore,
+  cacheKeyFor,
+  cacheSkipReason,
+  ifNoneMatchMatches,
+  resolveCachePolicy,
+  strongEtag,
+  type CacheConfig,
+  type CacheRouteStats,
+  type CacheSkipReason,
+  type CachedResponse,
+  type ResolvedCachePolicy,
+} from "./cache.js";
 export {
   DeprecationConfigError,
   deprecationHeaders,
@@ -213,6 +239,12 @@ export {
  *    `Access-Control-Allow-Origin` + `Vary: Origin`, and unsafe
  *    combinations (credentials with a `*` origin) fail closed at
  *    construction. See `cors.ts`.
+ * 11. Response cache (opt-in per route) — cacheable `GET` responses
+ *    are stored under a per-route TTL with a strong `ETag`, served
+ *    fresh without consuming quota, breaker, or bucket, and judged
+ *    against `If-None-Match` for `304` answers. Private responses
+ *    (Authorization/Cookie/Set-Cookie) are excluded unless the
+ *    route explicitly opts in by name. See `cache.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -353,6 +385,14 @@ export interface RouteConfig {
    * origins carry the `Access-Control-*` headers. See `cors.ts`.
    */
   cors?: CorsConfig;
+  /**
+   * Optional response cache for this route: per-route TTL, bounded
+   * LRU store, declared `Vary` partitioning, and the named
+   * private-response override. Only `GET` responses are stored;
+   * hits are served after auth/permission/version gates and consume
+   * no quota, breaker probe, or rate-limit token. See `cache.ts`.
+   */
+  cache?: CacheConfig;
   /** OpenAPI operation summary. Defaults to a generated per-method line. */
   summary?: string;
   /** OpenAPI operation description. */
@@ -483,6 +523,12 @@ export interface KeyUsage {
   deprecatedCalls: number;
   /** Calls rejected `410 VERSION_SUNSET` after a route's removal. */
   sunsetRejections: number;
+  /** GETs answered from a route's response cache (upstream untouched). */
+  cacheHits: number;
+  /** Cacheable GETs that missed and went to the upstream. */
+  cacheMisses: number;
+  /** Conditional requests answered `304` via If-None-Match. */
+  cacheNotModified: number;
 }
 
 /** Circuit-breaker state for one route, as exposed to operators. */
@@ -708,6 +754,21 @@ export class ApiGateway {
     string,
     { preflights: number; preflightRejections: number; originAllowed: number; originRejected: number }
   >();
+  /** Resolved cache policy per route prefix; absent = caching off. */
+  private readonly cacheByRoute = new Map<string, ResolvedCachePolicy>();
+  private readonly cacheStores = new Map<string, ResponseCacheStore>();
+  private readonly cacheCounters = new Map<
+    string,
+    {
+      hits: number;
+      misses: number;
+      notModified: number;
+      stores: number;
+      privateSkips: number;
+      noStoreSkips: number;
+      varySkips: number;
+    }
+  >();
   /** Resolved JWT verifier config; absent when no route accepts JWTs. */
   private readonly jwt: ResolvedJwtConfig | undefined;
 
@@ -836,6 +897,25 @@ export class ApiGateway {
           originRejected: 0,
         });
       }
+      if (route.cache !== undefined) {
+        try {
+          const policy = resolveCachePolicy(route.cache, `route ${route.prefix} cache`);
+          this.cacheByRoute.set(route.prefix, policy);
+          this.cacheStores.set(route.prefix, new ResponseCacheStore(policy));
+        } catch (err) {
+          if (err instanceof CacheConfigError) throw new GatewayConfigError(err.message);
+          throw err;
+        }
+        this.cacheCounters.set(route.prefix, {
+          hits: 0,
+          misses: 0,
+          notModified: 0,
+          stores: 0,
+          privateSkips: 0,
+          noStoreSkips: 0,
+          varySkips: 0,
+        });
+      }
       if (route.idempotency !== undefined || options.idempotency !== undefined) {
         const resolved = resolveIdempotency(
           options.idempotency,
@@ -893,6 +973,19 @@ export class ApiGateway {
                 : {}),
               ...(route.cors.exposedHeaders !== undefined
                 ? { exposedHeaders: [...route.cors.exposedHeaders] }
+                : {}),
+            },
+          }
+        : {}),
+      ...(route.cache !== undefined
+        ? {
+            cache: {
+              ...route.cache,
+              ...(route.cache.varyHeaders !== undefined
+                ? { varyHeaders: [...route.cache.varyHeaders] }
+                : {}),
+              ...(route.cache.cacheableStatuses !== undefined
+                ? { cacheableStatuses: [...route.cache.cacheableStatuses] }
                 : {}),
             },
           }
@@ -1024,6 +1117,9 @@ export class ApiGateway {
       scopeRejections: 0,
       deprecatedCalls: 0,
       sunsetRejections: 0,
+      cacheHits: 0,
+      cacheMisses: 0,
+      cacheNotModified: 0,
     });
     return {
       id,
@@ -1245,6 +1341,35 @@ export class ApiGateway {
         allowedOrigins: [...policy.allowedOrigins],
         allowCredentials: policy.allowCredentials,
         ...counters,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Cache counters per route that declares a policy: hits, misses,
+   * 304 answers, stores, and the named skip reasons that kept
+   * private / no-store / undeclared-Vary responses out.
+   */
+  cacheStats(): CacheRouteStats[] {
+    const nowMs = this.now();
+    const out: CacheRouteStats[] = [];
+    for (const route of this.routes) {
+      const policy = this.cacheByRoute.get(route.prefix);
+      const store = this.cacheStores.get(route.prefix);
+      const counters = this.cacheCounters.get(route.prefix);
+      if (policy === undefined || store === undefined || counters === undefined) continue;
+      const storeStats = store.stats(nowMs);
+      out.push({
+        route: route.prefix,
+        ttlMs: policy.ttlMs,
+        maxEntries: policy.maxEntries,
+        varyHeaders: [...policy.varyHeaders],
+        cachePrivateResponses: policy.cachePrivateResponses,
+        entries: storeStats.entries,
+        ...counters,
+        expirations: storeStats.expirations,
+        evictions: storeStats.evictions,
       });
     }
     return out;
@@ -1703,6 +1828,53 @@ export class ApiGateway {
       idemClaim = { scopeKey, fingerprint, ttlMs: idemPolicy.ttlMs };
     }
 
+    // 6b. Response cache (routes that opt in, GET only). Judged after
+    //    authentication, permission, ban, version, and idempotency —
+    //    a cached body is never served to a caller who could not have
+    //    fetched it live, and a sunset version replays nothing — and
+    //    before schema, burst, quota, breaker, and bucket, so a hit
+    //    consumes none of them. A miss is counted here; the store
+    //    decision happens on the upstream answer below.
+    const cachePolicy = this.cacheByRoute.get(route.prefix);
+    const cacheStore = this.cacheStores.get(route.prefix);
+    const cacheCounters = this.cacheCounters.get(route.prefix);
+    const cacheable = cachePolicy !== undefined && method === "GET";
+    let cacheKey: string | undefined;
+    if (cacheable && cacheStore !== undefined && cacheCounters !== undefined) {
+      cacheKey = cacheKeyFor(cachePolicy, method, rawPath, headers);
+      const hit = cacheStore.get(cacheKey, this.now());
+      if (hit !== undefined) {
+        cacheCounters.hits += 1;
+        usage.cacheHits += 1;
+        const ageSeconds = Math.max(0, Math.floor((this.now() - hit.storedAtMs) / 1000));
+        const hitHeaders: Record<string, string> = {
+          ...hit.headers,
+          ...versionHeaders,
+          etag: hit.etag,
+          "x-cache": "HIT",
+          age: String(ageSeconds),
+          "x-gateway-route": route.prefix,
+        };
+        if (hitHeaders["cache-control"] === undefined) {
+          hitHeaders["cache-control"] =
+            `public, max-age=${Math.floor(cachePolicy.ttlMs / 1000)}`;
+        }
+        if (cachePolicy.varyHeaders.length > 0 && hitHeaders["vary"] === undefined) {
+          hitHeaders["vary"] = cachePolicy.varyHeaders.join(", ");
+        }
+        if (ifNoneMatchMatches(headers["if-none-match"], hit.etag)) {
+          cacheCounters.notModified += 1;
+          usage.cacheNotModified += 1;
+          this.record(key, method, path, route.prefix, 304, "cache_not_modified");
+          return { status: 304, headers: hitHeaders, body: "" };
+        }
+        this.record(key, method, path, route.prefix, hit.status, "cache_hit");
+        return { status: hit.status, headers: hitHeaders, body: hit.body };
+      }
+      cacheCounters.misses += 1;
+      usage.cacheMisses += 1;
+    }
+
     // 7. Request-schema contract. Validated before the burst heuristic,
     //    breaker, and token bucket so a malformed body never consumes a
     //    token, a half-open probe slot, or an upstream call.
@@ -1949,6 +2121,79 @@ export class ApiGateway {
         idemHeaders = { "idempotent-replay": "false" };
       }
     }
+    // Response-cache settlement: a cacheable GET answer gets a strong
+    // ETag (the upstream's own validator wins when present) and is
+    // stored unless a named skip reason keeps it out — private
+    // responses by default, upstream no-store/private/no-cache and
+    // undeclared Vary always. If-None-Match is judged against the
+    // fresh validator too, so a revalidating client whose copy is
+    // still current gets 304 even on a cache miss.
+    const responseBody = upstreamResponse.body ?? "";
+    let cacheHeaders: Record<string, string> = {};
+    if (
+      cacheable &&
+      cachePolicy !== undefined &&
+      cacheStore !== undefined &&
+      cacheCounters !== undefined &&
+      cacheKey !== undefined &&
+      cachePolicy.cacheableStatuses.includes(status)
+    ) {
+      const upstreamHeaders = upstreamResponse.headers ?? {};
+      const etag =
+        Object.entries(upstreamHeaders).find(
+          ([name]) => name.toLowerCase() === "etag",
+        )?.[1] ?? strongEtag(responseBody);
+      const skip = cacheSkipReason(cachePolicy, headers, upstreamHeaders);
+      if (skip === undefined) {
+        cacheStore.set(
+          cacheKey,
+          {
+            status,
+            headers: { ...upstreamHeaders },
+            body: responseBody,
+            etag,
+            storedAtMs: this.now(),
+            expiresAtMs: this.now() + cachePolicy.ttlMs,
+          },
+          this.now(),
+        );
+        cacheCounters.stores += 1;
+        cacheHeaders = { etag, "x-cache": "MISS" };
+      } else {
+        if (skip === "private") cacheCounters.privateSkips += 1;
+        else if (skip === "no-store") cacheCounters.noStoreSkips += 1;
+        else cacheCounters.varySkips += 1;
+        cacheHeaders = { etag, "x-cache": "BYPASS" };
+      }
+      const hasCacheControl = Object.keys(upstreamHeaders).some(
+        (name) => name.toLowerCase() === "cache-control",
+      );
+      if (!hasCacheControl) {
+        cacheHeaders["cache-control"] =
+          `public, max-age=${Math.floor(cachePolicy.ttlMs / 1000)}`;
+      }
+      if (
+        cachePolicy.varyHeaders.length > 0 &&
+        !Object.keys(upstreamHeaders).some((name) => name.toLowerCase() === "vary")
+      ) {
+        cacheHeaders["vary"] = cachePolicy.varyHeaders.join(", ");
+      }
+      if (ifNoneMatchMatches(headers["if-none-match"], etag)) {
+        cacheCounters.notModified += 1;
+        usage.cacheNotModified += 1;
+        return {
+          status: 304,
+          headers: {
+            ...upstreamHeaders,
+            ...rateHeaders,
+            ...circuitHeadersNow(),
+            ...idemHeaders,
+            ...cacheHeaders,
+          },
+          body: "",
+        };
+      }
+    }
     return {
       status,
       headers: {
@@ -1956,8 +2201,9 @@ export class ApiGateway {
         ...rateHeaders,
         ...circuitHeadersNow(),
         ...idemHeaders,
+        ...cacheHeaders,
       },
-      body: upstreamResponse.body ?? "",
+      body: responseBody,
     };
   }
 
@@ -2109,6 +2355,9 @@ export class ApiGateway {
         scopeRejections: 0,
         deprecatedCalls: 0,
         sunsetRejections: 0,
+        cacheHits: 0,
+        cacheMisses: 0,
+        cacheNotModified: 0,
       };
       this.usage.set(principal.id, usage);
     }
@@ -2196,6 +2445,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "idempotency" && method === "GET") {
       return jsonResponse(200, { idempotency: this.idempotencyStats() });
+    }
+    if (segments.length === 2 && segments[1] === "cache" && method === "GET") {
+      return jsonResponse(200, { cache: this.cacheStats() });
     }
     if (segments.length === 2 && segments[1] === "cors" && method === "GET") {
       return jsonResponse(200, { cors: this.corsStats() });

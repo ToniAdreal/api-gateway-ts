@@ -312,6 +312,9 @@ test("usage counters are exact across outcomes", async () => {
     scopeRejections: 0,
     deprecatedCalls: 0,
     sunsetRejections: 0,
+    cacheHits: 0,
+    cacheMisses: 0,
+    cacheNotModified: 0,
   });
 });
 
