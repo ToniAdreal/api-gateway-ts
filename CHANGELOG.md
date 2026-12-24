@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0
+
+- W3C trace-context propagation, on by default (`tracing: { enabled: false }` restores exact pre-tracing behavior): inbound `traceparent` is validated strictly (version, non-zero hex ids, flags; uppercase and version `ff` are malformed) and propagated to the upstream with a fresh child span id and the caller's sampled flag preserved; `tracestate` forwards untouched. Absent headers start a new trace (`defaultSampled` controls its flag); malformed headers downgrade to a fresh trace and are counted, never rejected.
+- The trace id is recorded on every usage-log entry, added to gateway error bodies as `error.traceId` (`includeTraceIdInErrors: false` opts out), echoed on the response `traceparent` header, and exposed to upstream handlers as `req.traceId` / `req.spanId` / `req.traceSampled`. Counters via `gateway.tracingStats()` and `GET /admin/tracing` (propagated / generated / invalid-downgraded). New exports: `parseTraceparent`, `resolveTraceContext`, `formatTraceparent`, `newTraceId`, `newSpanId`, `resolveTracingPolicy`, `TracingConfigError`, and the tracing types. Honest boundary: context propagation only — no span collection or export, not an OpenTelemetry SDK.
+- 14 new tests (190 total); demo extended with a tracing walkthrough (propagated child span, malformed-header downgrade).
+
 ## 0.9.0
 
 - Per-route response cache with conditional requests: a route may declare `cache: { ttlMs, maxEntries?, varyHeaders?, cachePrivateResponses?, cacheableStatuses? }`. Only `GET` responses are stored, keyed by method + full path (query included) + declared `varyHeaders` values, in a bounded LRU store (default 512) with TTL-only invalidation (fresh strictly before the exact expiry instant). The lookup runs after authentication, permission, ban, version, and idempotency gates — a cached body never leaks to a caller who could not have fetched it live — and before schema, burst, quota, breaker, and bucket, so hits consume none of them and answer `x-cache: HIT` with `Age`.

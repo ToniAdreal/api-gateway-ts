@@ -83,7 +83,11 @@ async function main(): Promise<void> {
       echo: (req) => ({
         status: 200,
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ upstreamPath: req.upstreamPath, method: req.method }),
+        body: JSON.stringify({
+          upstreamPath: req.upstreamPath,
+          method: req.method,
+          traceparent: req.headers["traceparent"],
+        }),
       }),
       flaky: () => ({ status: flakySequence.shift() ?? flakyFixed, body: "flaky" }),
       retry: () => ({ status: retrySequence.shift() ?? 200, body: "retry" }),
@@ -342,6 +346,29 @@ async function main(): Promise<void> {
     `key-b     GET /catalog/private (Authorization) -> ${privateCall.status} x-cache=${privateCall.headers["x-cache"]} (private responses are never stored)`,
   );
   console.log(`cache stats: ${JSON.stringify(gateway.cacheStats())}`);
+
+  console.log("== tracing: W3C traceparent propagation ==");
+  const traced = await gateway.handle({
+    method: "GET",
+    path: "/api/ping",
+    headers: {
+      "x-api-key": keyB.apiKey,
+      traceparent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+    },
+  });
+  console.log(
+    `key-b     GET /api/ping (traceparent in) -> ${traced.status} upstream saw ${JSON.parse(traced.body).traceparent}`,
+  );
+  console.log(`  response traceparent=${traced.headers["traceparent"]} (same trace id, gateway child span)`);
+  const malformed = await gateway.handle({
+    method: "GET",
+    path: "/api/ping",
+    headers: { "x-api-key": keyB.apiKey, traceparent: "not-a-traceparent" },
+  });
+  console.log(
+    `key-b     GET /api/ping (malformed traceparent) -> ${malformed.status} downgraded to fresh trace ${malformed.headers["traceparent"]}`,
+  );
+  console.log(`tracing stats: ${JSON.stringify(gateway.tracingStats())}`);
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   assertValidJsonSchema,
@@ -76,7 +77,32 @@ import {
   type CacheRouteStats,
   type ResolvedCachePolicy,
 } from "./cache.js";
+import {
+  formatTraceparent,
+  resolveTraceContext,
+  resolveTracingPolicy,
+  TracingConfigError,
+  type ResolvedTracingPolicy,
+  type TraceContext,
+  type TracingConfig,
+  type TracingStats,
+} from "./tracing.js";
 
+export {
+  formatTraceparent,
+  newSpanId,
+  newTraceId,
+  parseTraceparent,
+  resolveTraceContext,
+  resolveTracingPolicy,
+  TracingConfigError,
+  type ParsedTraceparent,
+  type ResolvedTracingPolicy,
+  type TraceContext,
+  type TraceSource,
+  type TracingConfig,
+  type TracingStats,
+} from "./tracing.js";
 export {
   CorsConfigError,
   corsActualHeaders,
@@ -245,6 +271,13 @@ export {
  *    against `If-None-Match` for `304` answers. Private responses
  *    (Authorization/Cookie/Set-Cookie) are excluded unless the
  *    route explicitly opts in by name. See `cache.ts`.
+ * 12. W3C trace-context propagation — inbound `traceparent` is
+ *    validated and propagated with a fresh child span id for the
+ *    upstream hop; absent or malformed headers start a new trace
+ *    (malformed is counted, never rejected). The trace id lands on
+ *    the usage log, gateway error bodies, and the response
+ *    `traceparent` header. Propagation only: no span collection or
+ *    export. See `tracing.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -292,6 +325,12 @@ export interface UpstreamRequest {
    * forward it so a timed-out attempt stops consuming the upstream.
    */
   signal: AbortSignal;
+  /** W3C trace id of this request; absent when tracing is disabled. */
+  traceId?: string;
+  /** This gateway hop's span id (the forwarded `traceparent` parent). */
+  spanId?: string;
+  /** Sampled flag propagated from the caller (or the gateway default). */
+  traceSampled?: boolean;
 }
 
 export interface UpstreamResponse {
@@ -473,6 +512,15 @@ export interface GatewayOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Injectable randomness in [0, 1) for retry jitter. Defaults to Math.random. */
   random?: () => number;
+  /**
+   * W3C trace-context propagation. On by default: a valid inbound
+   * `traceparent` keeps its trace id across the gateway hop (child
+   * span id minted here), absent/malformed headers start a fresh
+   * trace, and the trace id is recorded on the usage log and gateway
+   * error bodies. `tracing: { enabled: false }` restores the exact
+   * pre-tracing behavior. See `tracing.ts`.
+   */
+  tracing?: TracingConfig;
   /** Called with every usage-log entry (e.g. to append JSONL to a file). */
   onUsage?: (entry: UsageLogEntry) => void;
 }
@@ -549,6 +597,8 @@ export interface UsageLogEntry {
   route: string | null;
   status: number;
   outcome: string;
+  /** W3C trace id of the request; absent when tracing is disabled. */
+  traceId?: string;
 }
 
 export interface CreatedKey {
@@ -769,6 +819,14 @@ export class ApiGateway {
       varySkips: number;
     }
   >();
+  private readonly tracing: ResolvedTracingPolicy;
+  private readonly tracingCounters = {
+    propagated: 0,
+    generated: 0,
+    invalidDowngraded: 0,
+  };
+  /** Per-request trace context, carried across the decision chain. */
+  private readonly traceStore = new AsyncLocalStorage<TraceContext>();
   /** Resolved JWT verifier config; absent when no route accepts JWTs. */
   private readonly jwt: ResolvedJwtConfig | undefined;
 
@@ -1038,6 +1096,13 @@ export class ApiGateway {
     }
     if (!isPositiveFinite(this.abuse.banDurationMs)) {
       throw new GatewayConfigError("abuse.banDurationMs must be a positive finite number");
+    }
+
+    try {
+      this.tracing = resolveTracingPolicy(options.tracing);
+    } catch (err) {
+      if (err instanceof TracingConfigError) throw new GatewayConfigError(err.message);
+      throw err;
     }
 
     this.now = options.now ?? Date.now;
@@ -1428,6 +1493,48 @@ export class ApiGateway {
    * CORS-decorated.
    */
   async handle(req: GatewayRequest): Promise<GatewayResponse> {
+    if (!this.tracing.enabled) return this.handleInner(req);
+    const headers = normalizeHeaders(req.headers);
+    const ctx = resolveTraceContext(headers["traceparent"], this.tracing);
+    if (ctx.source === "propagated") this.tracingCounters.propagated += 1;
+    else if (ctx.source === "generated") this.tracingCounters.generated += 1;
+    else this.tracingCounters.invalidDowngraded += 1;
+    const response = await this.traceStore.run(ctx, () => this.handleInner(req));
+    // Echo the gateway hop's context so the caller can correlate its
+    // logs with the gateway's and the upstream's. This runs after the
+    // cache/idempotency stores settled, so a stored response never
+    // carries a previous request's traceparent.
+    const decorated: GatewayResponse = {
+      ...response,
+      headers: { ...response.headers, traceparent: formatTraceparent(ctx) },
+    };
+    if (this.tracing.includeTraceIdInErrors && decorated.status >= 400) {
+      try {
+        const parsed = JSON.parse(decorated.body) as {
+          error?: Record<string, unknown>;
+        };
+        if (parsed.error !== undefined && typeof parsed.error === "object") {
+          parsed.error["traceId"] = ctx.traceId;
+          decorated.body = JSON.stringify(parsed);
+          if (decorated.headers["content-length"] !== undefined) {
+            decorated.headers["content-length"] = String(
+              Buffer.byteLength(decorated.body),
+            );
+          }
+        }
+      } catch {
+        // Non-JSON error body (upstream's own): leave it untouched.
+      }
+    }
+    return decorated;
+  }
+
+  /** Trace-context counters for operators. */
+  tracingStats(): TracingStats {
+    return { enabled: this.tracing.enabled, ...this.tracingCounters };
+  }
+
+  private async handleInner(req: GatewayRequest): Promise<GatewayResponse> {
     const method = (req.method ?? "").toUpperCase();
     const rawPath = typeof req.path === "string" && req.path.length > 0 ? req.path : "/";
     const path = rawPath.split("?")[0] ?? "/";
@@ -2029,12 +2136,26 @@ export class ApiGateway {
     let outcome: AttemptOutcome = { kind: "error" };
     for (;;) {
       attempts += 1;
+      const traceCtx = this.traceStore.getStore();
       outcome = await this.runAttempt(upstream!, resilience, {
         method,
         path,
         upstreamPath,
         routePrefix: route.prefix,
-        headers,
+        // Forward a child context: same trace id, this hop's span id
+        // as the upstream's parent. `tracestate` rides along untouched
+        // in the copied headers.
+        headers:
+          traceCtx === undefined
+            ? headers
+            : { ...headers, traceparent: formatTraceparent(traceCtx) },
+        ...(traceCtx !== undefined
+          ? {
+              traceId: traceCtx.traceId,
+              spanId: traceCtx.spanId,
+              traceSampled: traceCtx.sampled,
+            }
+          : {}),
         body,
         keyId: key.id,
         tenantId: key.tenantId,
@@ -2386,6 +2507,9 @@ export class ApiGateway {
       route,
       status,
       outcome,
+      ...(this.traceStore.getStore() !== undefined
+        ? { traceId: this.traceStore.getStore()!.traceId }
+        : {}),
     };
     this.log.push(entry);
     this.onUsage?.(entry);
@@ -2448,6 +2572,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "cache" && method === "GET") {
       return jsonResponse(200, { cache: this.cacheStats() });
+    }
+    if (segments.length === 2 && segments[1] === "tracing" && method === "GET") {
+      return jsonResponse(200, { tracing: this.tracingStats() });
     }
     if (segments.length === 2 && segments[1] === "cors" && method === "GET") {
       return jsonResponse(200, { cors: this.corsStats() });
