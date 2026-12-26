@@ -48,7 +48,7 @@ function makeGateway(
 }
 
 function errorCode(res: GatewayResponse): string {
-  return (JSON.parse(res.body) as { error: { code: string } }).error.code;
+  return (JSON.parse(res.body as string) as { error: { code: string } }).error.code;
 }
 
 const call = (gateway: ApiGateway, apiKey: string, path = "/api/x") =>
@@ -75,7 +75,7 @@ test("hard quota admits exactly the limit, then rejects QUOTA_EXCEEDED without t
   assert.equal(errorCode(over), "QUOTA_EXCEEDED");
   assert.equal(over.headers["x-quota-remaining"], "0");
   assert.ok(Number(over.headers["retry-after"]) >= 1);
-  const body = JSON.parse(over.body) as {
+  const body = JSON.parse(over.body as string) as {
     quota: { tenantId: string; limit: number; used: number; remaining: number };
   };
   assert.deepEqual(
@@ -397,7 +397,7 @@ test("admin tenant views list usage with per-key detail; unknown tenant is 404",
 
   const list = await admin("GET", "/admin/tenants");
   assert.equal(list.status, 200);
-  const tenants = (JSON.parse(list.body) as { tenants: { tenantId: string }[] }).tenants;
+  const tenants = (JSON.parse(list.body as string) as { tenants: { tenantId: string }[] }).tenants;
   assert.deepEqual(
     tenants.map((t) => t.tenantId),
     ["acme", "globex", "softco", "default"],
@@ -405,7 +405,7 @@ test("admin tenant views list usage with per-key detail; unknown tenant is 404",
 
   const single = await admin("GET", "/admin/tenants/acme");
   assert.equal(single.status, 200);
-  const view = JSON.parse(single.body) as {
+  const view = JSON.parse(single.body as string) as {
     used: number;
     remaining: number;
     resetAt: number;
@@ -427,7 +427,7 @@ test("admin tenant views list usage with per-key detail; unknown tenant is 404",
     JSON.stringify({ allowedPrefixes: ["*"], tenantId: "globex", label: "via-admin" }),
   );
   assert.equal(created.status, 201);
-  assert.equal((JSON.parse(created.body) as { tenantId: string }).tenantId, "globex");
+  assert.equal((JSON.parse(created.body as string) as { tenantId: string }).tenantId, "globex");
   const badTenant = await admin(
     "POST",
     "/admin/keys",

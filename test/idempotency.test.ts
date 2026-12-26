@@ -96,7 +96,7 @@ test("same key with a different body is rejected as key reuse", async () => {
   await post("/payments/charge", '{"amount":10}', "k");
   const conflict = await post("/payments/charge", '{"amount":99}', "k");
   assert.equal(conflict.status, 422);
-  assert.equal(JSON.parse(conflict.body).error.code, "IDEMPOTENCY_KEY_REUSED");
+  assert.equal(JSON.parse(conflict.body as string).error.code, "IDEMPOTENCY_KEY_REUSED");
   assert.equal(calls(), 1);
   assert.equal(gateway.usageFor(key.id)?.idempotencyConflicts, 1);
   // The original operation still replays afterwards.
@@ -109,7 +109,7 @@ test("same key on a different path under the route is a different operation", as
   await post("/payments/charge", "{}", "k");
   const conflict = await post("/payments/refund", "{}", "k");
   assert.equal(conflict.status, 422);
-  assert.equal(JSON.parse(conflict.body).error.code, "IDEMPOTENCY_KEY_REUSED");
+  assert.equal(JSON.parse(conflict.body as string).error.code, "IDEMPOTENCY_KEY_REUSED");
   assert.equal(calls(), 1);
 });
 
@@ -128,7 +128,7 @@ test("a duplicate arriving mid-execution gets 409, then replays after completion
   await new Promise((r) => setImmediate(r));
   const concurrent = await post("/payments/charge", "{}", "k");
   assert.equal(concurrent.status, 409);
-  assert.equal(JSON.parse(concurrent.body).error.code, "IDEMPOTENCY_IN_PROGRESS");
+  assert.equal(JSON.parse(concurrent.body as string).error.code, "IDEMPOTENCY_IN_PROGRESS");
   assert.equal(concurrent.headers["retry-after"], "1");
   release({ status: 200, body: "done" });
   const first = await firstPromise;
@@ -195,7 +195,7 @@ test("a schema rejection releases the key for a corrected retry", async () => {
   const { post, calls } = makeGateway({ schema: true });
   const bad = await post("/payments/charge", '{"amount":-1}', "k");
   assert.equal(bad.status, 422);
-  assert.equal(JSON.parse(bad.body).error.code, "SCHEMA_VIOLATION");
+  assert.equal(JSON.parse(bad.body as string).error.code, "SCHEMA_VIOLATION");
   // Same key, fixed body: not a conflict, because nothing executed.
   const fixed = await post("/payments/charge", '{"amount":5}', "k");
   assert.equal(fixed.status, 201);
@@ -261,7 +261,7 @@ test("stats and the admin surface report dedupe activity", async () => {
     headers: { "x-admin-key": "admin-secret" },
   });
   assert.equal(admin.status, 200);
-  assert.equal(JSON.parse(admin.body).idempotency.replays, 1);
+  assert.equal(JSON.parse(admin.body as string).idempotency.replays, 1);
   const outcomes = gateway.usageLog().map((e) => e.outcome);
   assert.ok(outcomes.includes("idempotent_replay"));
   assert.ok(outcomes.includes("idempotency_conflict"));
@@ -271,7 +271,7 @@ test("malformed idempotency keys are rejected before execution", async () => {
   const { post, calls } = makeGateway({});
   const tooLong = await post("/payments/charge", "{}", "x".repeat(256));
   assert.equal(tooLong.status, 400);
-  assert.equal(JSON.parse(tooLong.body).error.code, "INVALID_IDEMPOTENCY_KEY");
+  assert.equal(JSON.parse(tooLong.body as string).error.code, "INVALID_IDEMPOTENCY_KEY");
   assert.equal(calls(), 0);
 });
 

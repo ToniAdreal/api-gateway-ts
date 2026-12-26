@@ -127,7 +127,7 @@ test("at the exact sunset instant: 410 VERSION_SUNSET naming the successor, upst
   clock.t = SUNSET_AT; // boundary belongs to sunset
   const res = await call("/api/v1/orders");
   assert.equal(res.status, 410);
-  const body = JSON.parse(res.body) as {
+  const body = JSON.parse(res.body as string) as {
     error: { code: string; version: string; sunsetAt: string; successor: string };
   };
   assert.equal(body.error.code, "VERSION_SUNSET");
@@ -275,7 +275,7 @@ test("sunset-only declaration: current with no headers until removal, then 410 w
   clock.t = SUNSET_AT;
   const after = await call("/api/v1/orders");
   assert.equal(after.status, 410);
-  const body = JSON.parse(after.body) as { error: Record<string, unknown> };
+  const body = JSON.parse(after.body as string) as { error: Record<string, unknown> };
   assert.equal(body.error["code"], "VERSION_SUNSET");
   assert.equal("successor" in body.error, false);
   assert.equal(after.headers["link"], undefined);
@@ -416,7 +416,7 @@ test("admin /admin/versions reports lifecycle state per versioned route", async 
     headers: { "x-admin-key": "test-admin-key" },
   });
   assert.equal(res.status, 200);
-  const body = JSON.parse(res.body) as { versions: { route: string; state: string }[] };
+  const body = JSON.parse(res.body as string) as { versions: { route: string; state: string }[] };
   assert.deepEqual(
     body.versions.map((v) => [v.route, v.state]),
     [["/api/v1", "deprecated"]],

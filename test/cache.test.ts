@@ -76,7 +76,7 @@ test("second GET is a cache hit: upstream untouched, strong ETag, Age, counters"
   const first = await call();
   assert.equal(first.status, 200);
   assert.equal(first.headers["x-cache"], "MISS");
-  assert.equal(first.headers["etag"], strongEtag(first.body));
+  assert.equal(first.headers["etag"], strongEtag(first.body as string));
   assert.match(first.headers["etag"]!, /^"[0-9a-f]{64}"$/);
   assert.equal(first.headers["cache-control"], "public, max-age=60");
   advance(5_000);
@@ -387,7 +387,7 @@ test("admin surface exposes cache stats; routes without cache report none", asyn
     headers: { "x-admin-key": "test-admin-key" },
   });
   assert.equal(res.status, 200);
-  const parsed = JSON.parse(res.body) as { cache: { route: string; hits: number }[] };
+  const parsed = JSON.parse(res.body as string) as { cache: { route: string; hits: number }[] };
   assert.equal(parsed.cache.length, 1);
   assert.equal(parsed.cache[0]!.route, "/api");
   assert.equal(parsed.cache[0]!.hits, 1);

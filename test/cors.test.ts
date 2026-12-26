@@ -124,7 +124,7 @@ test("disallowed origin preflight is a named 403 and counted", async () => {
   const { gateway, preflight, goodPreflight, upstreamCalls } = makeGateway();
   const res = await preflight({ ...goodPreflight, origin: "https://evil.example" });
   assert.equal(res.status, 403);
-  assert.match(res.body, /CORS_ORIGIN_NOT_ALLOWED/);
+  assert.match(res.body as string, /CORS_ORIGIN_NOT_ALLOWED/);
   assert.equal(res.headers["access-control-allow-origin"], undefined);
   assert.equal(upstreamCalls(), 0);
   assert.equal(gateway.corsStats()[0]?.preflightRejections, 1);
@@ -138,14 +138,14 @@ test("preflight method and header legs reject by name; safelisted headers always
     "access-control-request-method": "DELETE",
   });
   assert.equal(badMethod.status, 403);
-  assert.match(badMethod.body, /CORS_METHOD_NOT_ALLOWED/);
+  assert.match(badMethod.body as string, /CORS_METHOD_NOT_ALLOWED/);
   const badHeader = await preflight({
     ...goodPreflight,
     "access-control-request-headers": "x-api-key, x-secret-probe",
   });
   assert.equal(badHeader.status, 403);
-  assert.match(badHeader.body, /CORS_HEADERS_NOT_ALLOWED/);
-  assert.match(badHeader.body, /x-secret-probe/);
+  assert.match(badHeader.body as string, /CORS_HEADERS_NOT_ALLOWED/);
+  assert.match(badHeader.body as string, /x-secret-probe/);
   const safelisted = await preflight({
     ...goodPreflight,
     "access-control-request-headers": "accept, accept-language, content-language",
@@ -303,7 +303,7 @@ test("routes without CORS and admin traffic get no CORS decoration; OPTIONS ther
   });
   assert.equal(admin.status, 200);
   assert.equal(admin.headers["access-control-allow-origin"], undefined);
-  const parsed = JSON.parse(admin.body) as { cors: unknown[] };
+  const parsed = JSON.parse(admin.body as string) as { cors: unknown[] };
   assert.equal(parsed.cors.length, 1);
   const options = await gateway.handle({
     method: "OPTIONS",

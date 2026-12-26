@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { ApiGateway, type GatewayResponse } from "./gateway.js";
 
 /**
@@ -43,6 +44,12 @@ async function main(): Promise<void> {
         upstream: "catalog",
         methods: ["GET"],
         cache: { ttlMs: 60_000, varyHeaders: ["accept-language"] },
+      },
+      {
+        prefix: "/reports",
+        upstream: "reports",
+        methods: ["GET"],
+        compression: { minBytes: 256 },
       },
       {
         prefix: "/flaky",
@@ -90,6 +97,17 @@ async function main(): Promise<void> {
         }),
       }),
       flaky: () => ({ status: flakySequence.shift() ?? flakyFixed, body: "flaky" }),
+      reports: () => ({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          rows: Array.from({ length: 60 }, (_, i) => ({
+            id: i,
+            name: `row-${i}`,
+            ok: true,
+          })),
+        }),
+      }),
       retry: () => ({ status: retrySequence.shift() ?? 200, body: "retry" }),
       catalog: () => {
         catalogCalls += 1;
@@ -225,7 +243,7 @@ async function main(): Promise<void> {
 
   console.log("== openapi: generated from the same route table ==");
   const spec = await gateway.handle({ method: "GET", path: "/openapi.json" });
-  const specDoc = JSON.parse(spec.body) as {
+  const specDoc = JSON.parse(spec.body as string) as {
     openapi: string;
     paths: Record<string, unknown>;
   };
@@ -357,7 +375,7 @@ async function main(): Promise<void> {
     },
   });
   console.log(
-    `key-b     GET /api/ping (traceparent in) -> ${traced.status} upstream saw ${JSON.parse(traced.body).traceparent}`,
+    `key-b     GET /api/ping (traceparent in) -> ${traced.status} upstream saw ${JSON.parse(traced.body as string).traceparent}`,
   );
   console.log(`  response traceparent=${traced.headers["traceparent"]} (same trace id, gateway child span)`);
   const malformed = await gateway.handle({
@@ -369,6 +387,34 @@ async function main(): Promise<void> {
     `key-b     GET /api/ping (malformed traceparent) -> ${malformed.status} downgraded to fresh trace ${malformed.headers["traceparent"]}`,
   );
   console.log(`tracing stats: ${JSON.stringify(gateway.tracingStats())}`);
+
+  nowMs += 31_000; // let the burst window (and any ban) lapse
+  console.log("== compression: /reports Accept-Encoding negotiation ==");
+  const identityReport = await gateway.handle({
+    method: "GET",
+    path: "/reports/daily",
+    headers: { "x-api-key": keyB.apiKey },
+  });
+  const gzipReport = await gateway.handle({
+    method: "GET",
+    path: "/reports/daily",
+    headers: { "x-api-key": keyB.apiKey, "accept-encoding": "gzip, deflate, br" },
+  });
+  const refusedReport = await gateway.handle({
+    method: "GET",
+    path: "/reports/daily",
+    headers: { "x-api-key": keyB.apiKey, "accept-encoding": "identity;q=0, br" },
+  });
+  console.log(
+    `key-b     GET /reports/daily (no Accept-Encoding) -> ${identityReport.status} identity ${(identityReport.body as string).length} bytes, vary=${identityReport.headers["vary"]}`,
+  );
+  console.log(
+    `key-b     GET /reports/daily (Accept-Encoding: gzip) -> ${gzipReport.status} ${gzipReport.headers["content-encoding"]} ${(gzipReport.body as Buffer).length} bytes, gunzips to ${gunzipSync(gzipReport.body as Buffer).length} bytes`,
+  );
+  console.log(
+    `key-b     GET /reports/daily (identity;q=0, br only) -> ${refusedReport.status} ${refusedReport.body}`,
+  );
+  console.log(`compression stats: ${JSON.stringify(gateway.compressionStats())}`);
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({

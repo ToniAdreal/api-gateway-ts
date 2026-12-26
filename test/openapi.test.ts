@@ -89,7 +89,7 @@ interface SchemaErrorBody {
 }
 
 function violationsOf(res: GatewayResponse) {
-  return (JSON.parse(res.body) as SchemaErrorBody).error.violations;
+  return (JSON.parse(res.body as string) as SchemaErrorBody).error.violations;
 }
 
 // ------------------------------------------------------- schema validator
@@ -220,7 +220,7 @@ test("every violation class is a 422 SCHEMA_VIOLATION and never reaches the upst
   for (const c of cases) {
     const res = await post(gateway, "/orders", c.body);
     assert.equal(res.status, 422, c.body);
-    const parsed = JSON.parse(res.body) as SchemaErrorBody;
+    const parsed = JSON.parse(res.body as string) as SchemaErrorBody;
     assert.equal(parsed.error.code, "SCHEMA_VIOLATION");
     assert.ok(
       parsed.error.violations.some((v) => v.path === c.path && v.keyword === c.keyword),
@@ -395,7 +395,7 @@ test("GET /openapi.json serves the generated document without a key", async () =
   const { gateway } = makeGateway();
   const res = await gateway.handle({ method: "GET", path: "/openapi.json" });
   assert.equal(res.status, 200);
-  assert.deepEqual(JSON.parse(res.body), gateway.openApiDocument());
+  assert.deepEqual(JSON.parse(res.body as string), gateway.openApiDocument());
   assert.equal(gateway.usageLog().at(-1)?.outcome, "openapi");
 });
 

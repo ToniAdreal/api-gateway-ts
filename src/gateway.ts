@@ -87,6 +87,20 @@ import {
   type TracingConfig,
   type TracingStats,
 } from "./tracing.js";
+import {
+  CompressionConfigError,
+  compressionSkipReason,
+  emptyCompressionSkips,
+  gzipResponse,
+  negotiateEncoding,
+  resolveCompressionPolicy,
+  withAcceptEncodingVary,
+  type CompressionConfig,
+  type CompressionRouteStats,
+  type CompressionSkipReason,
+  type EncodingNegotiation,
+  type ResolvedCompressionPolicy,
+} from "./compression.js";
 
 export {
   formatTraceparent,
@@ -103,6 +117,24 @@ export {
   type TracingConfig,
   type TracingStats,
 } from "./tracing.js";
+export {
+  CompressionConfigError,
+  compressionSkipReason,
+  gzipResponse,
+  isCompressibleContentType,
+  negotiateEncoding,
+  parseAcceptEncoding,
+  resolveCompressionPolicy,
+  weakenEtag,
+  withAcceptEncodingVary,
+  DEFAULT_COMPRESSIBLE_CONTENT_TYPES,
+  type CompressionConfig,
+  type CompressionRouteStats,
+  type CompressionSkipReason,
+  type EncodingNegotiation,
+  type NegotiatedEncoding,
+  type ResolvedCompressionPolicy,
+} from "./compression.js";
 export {
   CorsConfigError,
   corsActualHeaders,
@@ -278,6 +310,16 @@ export {
  *    the usage log, gateway error bodies, and the response
  *    `traceparent` header. Propagation only: no span collection or
  *    export. See `tracing.ts`.
+ * 13. Response compression (opt-in per route or gateway-wide) —
+ *    `Accept-Encoding` is negotiated with q-values (gzip vs
+ *    identity; neither acceptable is a `406` judged after auth and
+ *    before the upstream), eligible bodies are gzipped with
+ *    `Vary: Accept-Encoding`, a corrected `Content-Length`, and a
+ *    weakened `ETag`, and named exclusions (no-transform,
+ *    already-encoded, partial content, Set-Cookie, too small,
+ *    non-allowlisted type) stay identity and are counted. The
+ *    upstream is asked for identity, so cache/idempotency stores
+ *    keep the identity body. See `compression.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -294,7 +336,13 @@ export interface GatewayRequest {
 export interface GatewayResponse {
   status: number;
   headers: Record<string, string>;
-  body: string;
+  /**
+   * Response body. A string for identity responses; a `Buffer` of
+   * wire bytes when the gateway compressed the response (check
+   * `headers["content-encoding"]`). The `node:http` adapter sends
+   * either as-is.
+   */
+  body: string | Buffer;
 }
 
 export interface UpstreamRequest {
@@ -432,6 +480,16 @@ export interface RouteConfig {
    * no quota, breaker probe, or rate-limit token. See `cache.ts`.
    */
   cache?: CacheConfig;
+  /**
+   * Optional response compression for this route, merged over the
+   * gateway-level `compression`: `Accept-Encoding` q-value
+   * negotiation (gzip vs identity, `406` when neither is
+   * acceptable), a minimum body size, a zlib level, and a
+   * compressible content-type allowlist. `compression:
+   * { enabled: false }` opts the route out of a gateway-wide
+   * default. See `compression.ts`.
+   */
+  compression?: CompressionConfig;
   /** OpenAPI operation summary. Defaults to a generated per-method line. */
   summary?: string;
   /** OpenAPI operation description. */
@@ -512,6 +570,14 @@ export interface GatewayOptions {
   sleep?: (ms: number) => Promise<void>;
   /** Injectable randomness in [0, 1) for retry jitter. Defaults to Math.random. */
   random?: () => number;
+  /**
+   * Default response compression for routes without their own
+   * `compression`. Setting it enables `Accept-Encoding`
+   * negotiation on every route; routes may override individual
+   * fields or opt out with `{ enabled: false }`. See
+   * `compression.ts`.
+   */
+  compression?: CompressionConfig;
   /**
    * W3C trace-context propagation. On by default: a valid inbound
    * `traceparent` keeps its trace id across the gateway hop (child
@@ -776,6 +842,15 @@ function validateAllowedPrefixes(prefixes: unknown): string[] {
   return [...prefixes];
 }
 
+/** Per-request encoding negotiation, judged once in `handle()`. */
+interface EncodingDecision {
+  routePrefix: string;
+  policy: ResolvedCompressionPolicy;
+  negotiation: EncodingNegotiation;
+  /** Set when the 406 gate already counted this request. */
+  notAcceptableCounted: boolean;
+}
+
 export class ApiGateway {
   private readonly routes: RouteConfig[];
   private readonly upstreams: Record<string, UpstreamHandler>;
@@ -819,6 +894,19 @@ export class ApiGateway {
       varySkips: number;
     }
   >();
+  /** Resolved compression policy per route prefix; absent = off. */
+  private readonly compressionByRoute = new Map<string, ResolvedCompressionPolicy>();
+  private readonly compressionCounters = new Map<
+    string,
+    {
+      compressed: number;
+      identity: number;
+      notAcceptable: number;
+      bytesIn: number;
+      bytesOut: number;
+      skips: Record<CompressionSkipReason, number>;
+    }
+  >();
   private readonly tracing: ResolvedTracingPolicy;
   private readonly tracingCounters = {
     propagated: 0,
@@ -846,6 +934,16 @@ export class ApiGateway {
     }
     if (!Array.isArray(options.routes) || options.routes.length === 0) {
       throw new GatewayConfigError("routes must be a non-empty array");
+    }
+    if (options.compression !== undefined) {
+      try {
+        resolveCompressionPolicy(options.compression, undefined, "compression");
+      } catch (err) {
+        if (err instanceof CompressionConfigError) {
+          throw new GatewayConfigError(err.message);
+        }
+        throw err;
+      }
     }
     const seenPrefixes = new Set<string>();
     let jwtRouteCount = 0;
@@ -974,6 +1072,31 @@ export class ApiGateway {
           varySkips: 0,
         });
       }
+      if (route.compression !== undefined || options.compression !== undefined) {
+        try {
+          const policy = resolveCompressionPolicy(
+            options.compression,
+            route.compression,
+            `route ${route.prefix} compression`,
+          );
+          if (policy !== undefined) {
+            this.compressionByRoute.set(route.prefix, policy);
+            this.compressionCounters.set(route.prefix, {
+              compressed: 0,
+              identity: 0,
+              notAcceptable: 0,
+              bytesIn: 0,
+              bytesOut: 0,
+              skips: emptyCompressionSkips(),
+            });
+          }
+        } catch (err) {
+          if (err instanceof CompressionConfigError) {
+            throw new GatewayConfigError(err.message);
+          }
+          throw err;
+        }
+      }
       if (route.idempotency !== undefined || options.idempotency !== undefined) {
         const resolved = resolveIdempotency(
           options.idempotency,
@@ -1044,6 +1167,16 @@ export class ApiGateway {
                 : {}),
               ...(route.cache.cacheableStatuses !== undefined
                 ? { cacheableStatuses: [...route.cache.cacheableStatuses] }
+                : {}),
+            },
+          }
+        : {}),
+      ...(route.compression !== undefined
+        ? {
+            compression: {
+              ...route.compression,
+              ...(route.compression.contentTypes !== undefined
+                ? { contentTypes: [...route.compression.contentTypes] }
                 : {}),
             },
           }
@@ -1440,6 +1573,35 @@ export class ApiGateway {
     return out;
   }
 
+  /**
+   * Compression counters per route with an active policy: gzipped
+   * vs identity answers, 406 rejections, byte totals for the
+   * compressed set, and the named skip reasons. Every judged
+   * response lands in exactly one bucket.
+   */
+  compressionStats(): CompressionRouteStats[] {
+    const out: CompressionRouteStats[] = [];
+    for (const route of this.routes) {
+      const policy = this.compressionByRoute.get(route.prefix);
+      const counters = this.compressionCounters.get(route.prefix);
+      if (policy === undefined || counters === undefined) continue;
+      out.push({
+        route: route.prefix,
+        minBytes: policy.minBytes,
+        level: policy.level,
+        contentTypes: [...policy.contentTypes],
+        compressSetCookieResponses: policy.compressSetCookieResponses,
+        compressed: counters.compressed,
+        identity: counters.identity,
+        notAcceptable: counters.notAcceptable,
+        bytesIn: counters.bytesIn,
+        bytesOut: counters.bytesOut,
+        skips: { ...counters.skips },
+      });
+    }
+    return out;
+  }
+
   openApiDocument(): OpenApiDocument {
     // generateOpenApi keys 503/504 off the route's resilience presence;
     // hand it the resolved policy so gateway-level resilience (which
@@ -1493,13 +1655,24 @@ export class ApiGateway {
    * CORS-decorated.
    */
   async handle(req: GatewayRequest): Promise<GatewayResponse> {
-    if (!this.tracing.enabled) return this.handleInner(req);
+    // Encoding negotiation is judged once, here, but only enforced
+    // inside the chain (the 406 gate sits after auth/permission/
+    // version, so an unauthenticated caller learns nothing about
+    // the route table) and only applied to the finished response
+    // below, after CORS and tracing decoration — so cache and
+    // idempotency stores always keep the identity body.
+    const decision = this.encodingDecision(req);
+    if (!this.tracing.enabled) {
+      return this.applyCompression(req, await this.handleInner(req, decision), decision);
+    }
     const headers = normalizeHeaders(req.headers);
     const ctx = resolveTraceContext(headers["traceparent"], this.tracing);
     if (ctx.source === "propagated") this.tracingCounters.propagated += 1;
     else if (ctx.source === "generated") this.tracingCounters.generated += 1;
     else this.tracingCounters.invalidDowngraded += 1;
-    const response = await this.traceStore.run(ctx, () => this.handleInner(req));
+    const response = await this.traceStore.run(ctx, () =>
+      this.handleInner(req, decision),
+    );
     // Echo the gateway hop's context so the caller can correlate its
     // logs with the gateway's and the upstream's. This runs after the
     // cache/idempotency stores settled, so a stored response never
@@ -1510,7 +1683,7 @@ export class ApiGateway {
     };
     if (this.tracing.includeTraceIdInErrors && decorated.status >= 400) {
       try {
-        const parsed = JSON.parse(decorated.body) as {
+        const parsed = JSON.parse(decorated.body as string) as {
           error?: Record<string, unknown>;
         };
         if (parsed.error !== undefined && typeof parsed.error === "object") {
@@ -1518,7 +1691,7 @@ export class ApiGateway {
           decorated.body = JSON.stringify(parsed);
           if (decorated.headers["content-length"] !== undefined) {
             decorated.headers["content-length"] = String(
-              Buffer.byteLength(decorated.body),
+              Buffer.byteLength(decorated.body as string),
             );
           }
         }
@@ -1526,7 +1699,109 @@ export class ApiGateway {
         // Non-JSON error body (upstream's own): leave it untouched.
       }
     }
-    return decorated;
+    return this.applyCompression(req, decorated, decision);
+  }
+
+  /** Negotiate `Accept-Encoding` for the matched route, if it compresses. */
+  private encodingDecision(req: GatewayRequest): EncodingDecision | undefined {
+    const rawPath = typeof req.path === "string" && req.path.length > 0 ? req.path : "/";
+    const path = rawPath.split("?")[0] ?? "/";
+    if (path === "/admin" || path.startsWith("/admin/") || path === "/openapi.json") {
+      return undefined;
+    }
+    const route = this.matchRoute(path);
+    if (route === undefined) return undefined;
+    const policy = this.compressionByRoute.get(route.prefix);
+    if (policy === undefined) return undefined;
+    const headers = normalizeHeaders(req.headers);
+    return {
+      routePrefix: route.prefix,
+      policy,
+      negotiation: negotiateEncoding(headers["accept-encoding"]),
+      notAcceptableCounted: false,
+    };
+  }
+
+  /**
+   * Final response transform for compression routes. Counts every
+   * judged response in exactly one bucket (compressed / identity /
+   * not-acceptable / named skip) and merges `Vary: Accept-Encoding`
+   * into identity and skipped answers too, so shared caches
+   * partition by coding. CORS preflights never reach here as
+   * judged responses: they return inside `handleInner`, but this
+   * wrapper would still see them — they are detected and passed
+   * through uncounted.
+   */
+  private async applyCompression(
+    req: GatewayRequest,
+    response: GatewayResponse,
+    decision: EncodingDecision | undefined,
+  ): Promise<GatewayResponse> {
+    if (decision === undefined) return response;
+    const method = (req.method ?? "").toUpperCase();
+    const headers = normalizeHeaders(req.headers);
+    if (
+      method === "OPTIONS" &&
+      headers["origin"] !== undefined &&
+      headers["access-control-request-method"] !== undefined &&
+      this.corsByRoute.has(decision.routePrefix)
+    ) {
+      return response;
+    }
+    const counters = this.compressionCounters.get(decision.routePrefix)!;
+    const { negotiation } = decision;
+    if (negotiation.encoding === "identity") {
+      counters.identity += 1;
+      return { ...response, headers: withAcceptEncodingVary(response.headers) };
+    }
+    if (negotiation.encoding === "not-acceptable") {
+      // The 406 gate inside the chain counts and answers requests
+      // that reach it. Responses decided before that gate (auth,
+      // ban, method, sunset) are gateway errors the client still
+      // needs to read, so they go out identity and count as such.
+      if (decision.notAcceptableCounted) return response;
+      counters.identity += 1;
+      return { ...response, headers: withAcceptEncodingVary(response.headers) };
+    }
+    // Negotiation chose gzip. Internal bodies are always strings
+    // here (only this transform produces a Buffer).
+    const body = response.body as string;
+    const skip = compressionSkipReason(
+      decision.policy,
+      method,
+      response.status,
+      response.headers,
+      Buffer.byteLength(body),
+      negotiation.identityQ === 0,
+    );
+    if (skip !== undefined) {
+      if (
+        negotiation.identityQ === 0 &&
+        skip !== "no-body-status" &&
+        skip !== "head" &&
+        skip !== "already-encoded"
+      ) {
+        // Identity was refused and a hard exclusion blocks gzip:
+        // answer 406 rather than a representation the client
+        // refused. (The upstream already ran; the pre-execution
+        // 406 gate covers the neither-acceptable case, this covers
+        // representations that turn out untransformable.)
+        counters.notAcceptable += 1;
+        return errorResponse(
+          406,
+          "ENCODING_NOT_ACCEPTABLE",
+          "response cannot be sent in an acceptable content coding (gateway offers gzip or identity)",
+          { vary: "Accept-Encoding", "x-gateway-route": decision.routePrefix },
+        );
+      }
+      counters.skips[skip] += 1;
+      return { ...response, headers: withAcceptEncodingVary(response.headers) };
+    }
+    const gzipped = await gzipResponse(decision.policy, response.headers, body);
+    counters.compressed += 1;
+    counters.bytesIn += Buffer.byteLength(body);
+    counters.bytesOut += gzipped.body.length;
+    return { status: response.status, headers: gzipped.headers, body: gzipped.body };
   }
 
   /** Trace-context counters for operators. */
@@ -1534,7 +1809,10 @@ export class ApiGateway {
     return { enabled: this.tracing.enabled, ...this.tracingCounters };
   }
 
-  private async handleInner(req: GatewayRequest): Promise<GatewayResponse> {
+  private async handleInner(
+    req: GatewayRequest,
+    decision: EncodingDecision | undefined,
+  ): Promise<GatewayResponse> {
     const method = (req.method ?? "").toUpperCase();
     const rawPath = typeof req.path === "string" && req.path.length > 0 ? req.path : "/";
     const path = rawPath.split("?")[0] ?? "/";
@@ -1566,7 +1844,7 @@ export class ApiGateway {
           "x-gateway-route": route.prefix,
         });
       }
-      const response = await this.handleRequest(req);
+      const response = await this.handleRequest(req, decision);
       if (origin !== undefined) {
         if (matchCorsOrigin(policy, origin) !== undefined) counters.originAllowed += 1;
         else counters.originRejected += 1;
@@ -1597,10 +1875,13 @@ export class ApiGateway {
         headers: { ...merged, ...corsHeaders, vary: varyTokens.join(", ") },
       };
     }
-    return this.handleRequest(req);
+    return this.handleRequest(req, decision);
   }
 
-  private async handleRequest(req: GatewayRequest): Promise<GatewayResponse> {
+  private async handleRequest(
+    req: GatewayRequest,
+    decision: EncodingDecision | undefined,
+  ): Promise<GatewayResponse> {
     const method = (req.method ?? "").toUpperCase();
     const rawPath = typeof req.path === "string" && req.path.length > 0 ? req.path : "/";
     const path = rawPath.split("?")[0] ?? "/";
@@ -1861,6 +2142,25 @@ export class ApiGateway {
         usage.deprecatedCalls += 1;
         versionHeaders = deprecationHeaders(routeVersion);
       }
+    }
+
+    // 5c. Encoding negotiation gate. When the client accepts
+    //    neither gzip nor identity, the answer is 406 — judged
+    //    after authentication, permission, ban, method, and version
+    //    (route-table facts stay behind auth) and before
+    //    idempotency replay, cache, schema, quota, breaker, bucket,
+    //    and the upstream, so a refused representation executes
+    //    nothing and consumes nothing.
+    if (decision !== undefined && decision.negotiation.encoding === "not-acceptable") {
+      decision.notAcceptableCounted = true;
+      this.compressionCounters.get(route.prefix)!.notAcceptable += 1;
+      this.record(key, method, path, route.prefix, 406, "encoding_not_acceptable");
+      return errorResponse(
+        406,
+        "ENCODING_NOT_ACCEPTABLE",
+        "no acceptable content coding: gateway offers gzip or identity",
+        { ...versionHeaders, vary: "Accept-Encoding", "x-gateway-route": route.prefix },
+      );
     }
 
     // 6. Idempotency-Key dedupe (routes that opt in). Resolved before
@@ -2145,10 +2445,18 @@ export class ApiGateway {
         // Forward a child context: same trace id, this hop's span id
         // as the upstream's parent. `tracestate` rides along untouched
         // in the copied headers.
-        headers:
-          traceCtx === undefined
-            ? headers
-            : { ...headers, traceparent: formatTraceparent(traceCtx) },
+        headers: {
+          ...headers,
+          // The gateway owns compression on this route: ask the
+          // upstream for identity so it never double-compresses
+          // (and the stores keep the identity body).
+          ...(this.compressionByRoute.has(route.prefix)
+            ? { "accept-encoding": "identity" }
+            : {}),
+          ...(traceCtx === undefined
+            ? {}
+            : { traceparent: formatTraceparent(traceCtx) }),
+        },
         ...(traceCtx !== undefined
           ? {
               traceId: traceCtx.traceId,
@@ -2572,6 +2880,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "cache" && method === "GET") {
       return jsonResponse(200, { cache: this.cacheStats() });
+    }
+    if (segments.length === 2 && segments[1] === "compression" && method === "GET") {
+      return jsonResponse(200, { compression: this.compressionStats() });
     }
     if (segments.length === 2 && segments[1] === "tracing" && method === "GET") {
       return jsonResponse(200, { tracing: this.tracingStats() });

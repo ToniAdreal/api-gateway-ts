@@ -154,7 +154,7 @@ test("gateway error bodies carry the trace id", async () => {
   const { gateway, call } = makeGateway();
   const res = await call({ traceparent: VALID }, "/nope");
   assert.equal(res.status, 404);
-  const body = JSON.parse(res.body) as { error: { code: string; traceId: string } };
+  const body = JSON.parse(res.body as string) as { error: { code: string; traceId: string } };
   assert.equal(body.error.code, "NO_ROUTE");
   assert.equal(body.error.traceId, TRACE_ID);
   assert.match(res.headers["traceparent"]!, TP_SHAPE);
@@ -168,7 +168,7 @@ test("gateway error bodies carry the trace id", async () => {
   });
   assert.equal(anon.status, 401);
   assert.equal(
-    (JSON.parse(anon.body) as { error: { traceId: string } }).error.traceId,
+    (JSON.parse(anon.body as string) as { error: { traceId: string } }).error.traceId,
     TRACE_ID,
   );
 });
@@ -176,7 +176,7 @@ test("gateway error bodies carry the trace id", async () => {
 test("includeTraceIdInErrors: false keeps error bodies clean", async () => {
   const { call } = makeGateway({ tracing: { includeTraceIdInErrors: false } });
   const res = await call({ traceparent: VALID }, "/nope");
-  const body = JSON.parse(res.body) as { error: Record<string, unknown> };
+  const body = JSON.parse(res.body as string) as { error: Record<string, unknown> };
   assert.equal(body.error["traceId"], undefined);
   assert.match(res.headers["traceparent"]!, TP_SHAPE);
 });
@@ -198,7 +198,7 @@ test("tracing disabled restores pre-tracing behavior exactly", async () => {
   assert.equal(gateway.usageLog().at(-1)?.traceId, undefined);
   const err = await call({}, "/nope");
   assert.equal(
-    (JSON.parse(err.body) as { error: Record<string, unknown> }).error["traceId"],
+    (JSON.parse(err.body as string) as { error: Record<string, unknown> }).error["traceId"],
     undefined,
   );
   assert.deepEqual(gateway.tracingStats(), {
@@ -233,7 +233,7 @@ test("admin /admin/tracing exposes the counters", async () => {
     headers: { "x-admin-key": "test-admin-key" },
   });
   assert.equal(res.status, 200);
-  assert.deepEqual(JSON.parse(res.body), {
+  assert.deepEqual(JSON.parse(res.body as string), {
     // The admin call itself carries no header, so it counts as generated.
     tracing: { enabled: true, propagated: 1, generated: 1, invalidDowngraded: 1 },
   });

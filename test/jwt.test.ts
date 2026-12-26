@@ -79,7 +79,7 @@ function assertJwtCode(fn: () => unknown, code: string): void {
 }
 
 function errorCode(res: GatewayResponse): string {
-  return (JSON.parse(res.body) as { error: { code: string } }).error.code;
+  return (JSON.parse(res.body as string) as { error: { code: string } }).error.code;
 }
 
 // ------------------------------------------------------------ verifyJwt
@@ -456,7 +456,7 @@ test("requiredScopes gate: insufficient scope is a named 403 with the missing li
   });
   assert.equal(res.status, 403);
   assert.equal(errorCode(res), "INSUFFICIENT_SCOPE");
-  const body = JSON.parse(res.body) as {
+  const body = JSON.parse(res.body as string) as {
     error: { requiredScopes: string[]; missingScopes: string[] };
   };
   assert.deepEqual(body.error.requiredScopes, ["profile:read"]);

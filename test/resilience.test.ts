@@ -103,7 +103,7 @@ function makeGateway(
 }
 
 function errorCode(res: GatewayResponse): string {
-  return (JSON.parse(res.body) as { error: { code: string } }).error.code;
+  return (JSON.parse(res.body as string) as { error: { code: string } }).error.code;
 }
 
 // ------------------------------------------------------------ circuit open
@@ -464,7 +464,7 @@ test("admin /admin/circuits exposes breaker state; resetCircuit closes it", asyn
   });
   assert.equal(res.status, 200);
   const circuits = (
-    JSON.parse(res.body) as {
+    JSON.parse(res.body as string) as {
       circuits: { route: string; state: string; fastFailures: number; opens: number }[];
     }
   ).circuits;

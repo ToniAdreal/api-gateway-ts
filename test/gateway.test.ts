@@ -67,7 +67,7 @@ function makeGateway(clock: FakeClock, overrides: Partial<GatewayOptions> = {}) 
 }
 
 function errorCode(res: GatewayResponse): string {
-  return (JSON.parse(res.body) as { error: { code: string } }).error.code;
+  return (JSON.parse(res.body as string) as { error: { code: string } }).error.code;
 }
 
 const KEY_A = "test-key-a-0001";
@@ -353,7 +353,7 @@ test("burst heuristic bans the key and rejects the triggering attempt", async ()
   const banned = await call();
   assert.equal(banned.status, 403);
   assert.equal(errorCode(banned), "KEY_BANNED");
-  const ban = (JSON.parse(banned.body) as { ban: { reason: string } }).ban;
+  const ban = (JSON.parse(banned.body as string) as { ban: { reason: string } }).ban;
   assert.equal(ban.reason, "BURST");
   assert.equal(billing.calls.length, 5);
   assert.equal(gateway.usageFor(key.id)?.bannedRejections, 1);
@@ -411,7 +411,7 @@ test("upstream error-rate heuristic bans after enough failing samples", async ()
   for (let i = 0; i < 4; i += 1) assert.equal((await call()).status, 500);
   const banned = await call();
   assert.equal(banned.status, 403);
-  const ban = (JSON.parse(banned.body) as { ban: { reason: string } }).ban;
+  const ban = (JSON.parse(banned.body as string) as { ban: { reason: string } }).ban;
   assert.equal(ban.reason, "UPSTREAM_ERROR_RATE");
   assert.equal(billing.calls.length, 4);
 });
@@ -470,7 +470,7 @@ test("upstream throw becomes 502 UPSTREAM_ERROR and counts as an upstream error"
   });
   assert.equal(res.status, 502);
   assert.equal(errorCode(res), "UPSTREAM_ERROR");
-  assert.ok(!res.body.includes("internal host"), "internal error detail must not leak");
+  assert.ok(!(res.body as string).includes("internal host"), "internal error detail must not leak");
   const usage = gateway.usageFor(key.id);
   assert.equal(usage?.proxied, 1);
   assert.equal(usage?.upstreamErrors, 1);
@@ -490,7 +490,7 @@ test("admin can create a key, it works immediately, revoke kills it, list hides 
     body: JSON.stringify({ label: "ci", allowedPrefixes: ["/api"] }),
   });
   assert.equal(created.status, 201);
-  const { id, apiKey } = JSON.parse(created.body) as { id: string; apiKey: string };
+  const { id, apiKey } = JSON.parse(created.body as string) as { id: string; apiKey: string };
   assert.ok(apiKey.startsWith("gwk_"));
 
   const ok = await gateway.handle({
@@ -502,8 +502,8 @@ test("admin can create a key, it works immediately, revoke kills it, list hides 
 
   const list = await gateway.handle({ method: "GET", path: "/admin/keys", headers: ADMIN });
   assert.equal(list.status, 200);
-  assert.ok(!list.body.includes(apiKey), "key list must not contain the plaintext key");
-  assert.ok(!list.body.includes("keyHash"), "key list must not contain key hashes");
+  assert.ok(!(list.body as string).includes(apiKey), "key list must not contain the plaintext key");
+  assert.ok(!(list.body as string).includes("keyHash"), "key list must not contain key hashes");
 
   const revoked = await gateway.handle({
     method: "DELETE",
@@ -579,7 +579,7 @@ test("admin usage endpoints report counters and require the admin key", async ()
 
   const all = await gateway.handle({ method: "GET", path: "/admin/usage", headers: ADMIN });
   assert.equal(all.status, 200);
-  const keys = (JSON.parse(all.body) as { keys: { keyId: string; proxied: number }[] }).keys;
+  const keys = (JSON.parse(all.body as string) as { keys: { keyId: string; proxied: number }[] }).keys;
   assert.equal(keys.find((k) => k.keyId === key.id)?.proxied, 1);
 
   const single = await gateway.handle({
@@ -622,7 +622,7 @@ test("admin can list bans and lift them", async () => {
 
   const bans = await gateway.handle({ method: "GET", path: "/admin/bans", headers: ADMIN });
   assert.equal(bans.status, 200);
-  const listed = (JSON.parse(bans.body) as { bans: { keyId: string; reason: string }[] }).bans;
+  const listed = (JSON.parse(bans.body as string) as { bans: { keyId: string; reason: string }[] }).bans;
   assert.equal(listed.length, 1);
   assert.equal(listed[0]?.keyId, key.id);
   assert.equal(listed[0]?.reason, "BURST");
