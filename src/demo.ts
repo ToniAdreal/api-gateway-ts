@@ -14,6 +14,7 @@ async function main(): Promise<void> {
   let flakyFixed = 200;
   const retrySequence = [500, 200];
   let catalogCalls = 0;
+  let poolAStatus = 200;
   const gateway = new ApiGateway({
     routes: [
       { prefix: "/api", upstream: "echo", rateLimit: { capacity: 3, refillPerSecond: 1 } },
@@ -50,6 +51,20 @@ async function main(): Promise<void> {
         upstream: "reports",
         methods: ["GET"],
         compression: { minBytes: 256 },
+      },
+      {
+        prefix: "/pool",
+        upstream: "pool-a",
+        methods: ["GET"],
+        pool: {
+          members: [
+            { upstream: "pool-a", weight: 2 },
+            { upstream: "pool-b", weight: 1 },
+          ],
+          failureThreshold: 2,
+          ejectionCooldownMs: 30_000,
+          slowStartMs: 10_000,
+        },
       },
       {
         prefix: "/flaky",
@@ -97,6 +112,14 @@ async function main(): Promise<void> {
         }),
       }),
       flaky: () => ({ status: flakySequence.shift() ?? flakyFixed, body: "flaky" }),
+      "pool-a": (req) => ({
+        status: poolAStatus,
+        body: JSON.stringify({ member: req.upstreamName }),
+      }),
+      "pool-b": (req) => ({
+        status: 200,
+        body: JSON.stringify({ member: req.upstreamName }),
+      }),
       reports: () => ({
         status: 200,
         headers: { "content-type": "application/json" },
@@ -415,6 +438,41 @@ async function main(): Promise<void> {
     `key-b     GET /reports/daily (identity;q=0, br only) -> ${refusedReport.status} ${refusedReport.body}`,
   );
   console.log(`compression stats: ${JSON.stringify(gateway.compressionStats())}`);
+
+  nowMs += 11_000; // let the burst window lapse before the pool walkthrough
+  console.log("== upstream pool: /pool weighted 2:1 (pool-a:pool-b), passive ejection ==");
+  for (let i = 0; i < 3; i += 1) {
+    const res = await gateway.handle({
+      method: "GET",
+      path: "/pool/data",
+      headers: { "x-api-key": keyB.apiKey },
+    });
+    console.log(`key-b     GET /pool/data -> ${res.status} member=${res.headers["x-upstream-member"]}`);
+  }
+  poolAStatus = 500;
+  nowMs += 11_000;
+  console.log("-- pool-a starts failing: two consecutive failures eject it --");
+  for (let i = 0; i < 4; i += 1) {
+    const res = await gateway.handle({
+      method: "GET",
+      path: "/pool/data",
+      headers: { "x-api-key": keyB.apiKey },
+    });
+    console.log(`key-b     GET /pool/data -> ${res.status} member=${res.headers["x-upstream-member"]}`);
+  }
+  console.log(`pool states: ${JSON.stringify(gateway.poolStates())}`);
+  poolAStatus = 200;
+  nowMs += 35_000; // 30s ejection cooldown + 5s into the 10s slow-start ramp
+  console.log("-- fake clock +35s: pool-a returns under slow start at half weight --");
+  for (let i = 0; i < 2; i += 1) {
+    const res = await gateway.handle({
+      method: "GET",
+      path: "/pool/data",
+      headers: { "x-api-key": keyB.apiKey },
+    });
+    console.log(`key-b     GET /pool/data -> ${res.status} member=${res.headers["x-upstream-member"]}`);
+  }
+  console.log(`pool states: ${JSON.stringify(gateway.poolStates())}`);
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({

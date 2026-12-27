@@ -315,6 +315,7 @@ test("usage counters are exact across outcomes", async () => {
     cacheHits: 0,
     cacheMisses: 0,
     cacheNotModified: 0,
+    poolExhaustedRejections: 0,
   });
 });
 

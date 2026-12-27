@@ -101,6 +101,13 @@ import {
   type EncodingNegotiation,
   type ResolvedCompressionPolicy,
 } from "./compression.js";
+import {
+  PoolConfigError,
+  resolvePoolConfig,
+  UpstreamPool,
+  type PoolConfig,
+  type PoolSnapshot,
+} from "./pool.js";
 
 export {
   formatTraceparent,
@@ -135,6 +142,19 @@ export {
   type NegotiatedEncoding,
   type ResolvedCompressionPolicy,
 } from "./compression.js";
+export {
+  PoolConfigError,
+  resolvePoolConfig,
+  UpstreamPool,
+  type PoolConfig,
+  type PoolMemberConfig,
+  type PoolMemberSnapshot,
+  type PoolMemberState,
+  type PoolSnapshot,
+  type PoolStrategy,
+  type ResolvedPoolConfig,
+  type ResolvedPoolMember,
+} from "./pool.js";
 export {
   CorsConfigError,
   corsActualHeaders,
@@ -320,6 +340,14 @@ export {
  *    non-allowlisted type) stay identity and are counted. The
  *    upstream is asked for identity, so cache/idempotency stores
  *    keep the identity body. See `compression.ts`.
+ * 14. Upstream pool load balancing (opt-in per route) — a route may
+ *    bind a pool of weighted upstream members instead of one
+ *    handler, selected by smooth weighted round-robin or
+ *    least-connections. Passive health ejects a member after
+ *    consecutive attempt failures and returns it under slow start;
+ *    retries move to a different member, the circuit breaker stays
+ *    per route, and a fully ejected pool answers a named
+ *    `503 UPSTREAM_POOL_EXHAUSTED`. See `pool.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -352,6 +380,12 @@ export interface UpstreamRequest {
   /** Path with the matched route prefix stripped ("/" when nothing remains). */
   upstreamPath: string;
   routePrefix: string;
+  /**
+   * Name of the upstream handler this attempt runs against: the
+   * route's `upstream`, or the pool member selected for this
+   * attempt on a pooled route.
+   */
+  upstreamName: string;
   headers: Record<string, string>;
   body: string;
   /**
@@ -490,6 +524,17 @@ export interface RouteConfig {
    * default. See `compression.ts`.
    */
   compression?: CompressionConfig;
+  /**
+   * Optional upstream pool for this route: weighted members
+   * selected by smooth weighted round-robin or least-connections,
+   * with passive health ejection and slow-start recovery. When
+   * set, the pool replaces the single `upstream` handler for
+   * proxying (the named `upstream` must still exist and is the
+   * route's identity in circuit/OpenAPI views); retries move to a
+   * different member, and a fully ejected pool answers
+   * `503 UPSTREAM_POOL_EXHAUSTED`. See `pool.ts`.
+   */
+  pool?: PoolConfig;
   /** OpenAPI operation summary. Defaults to a generated per-method line. */
   summary?: string;
   /** OpenAPI operation description. */
@@ -643,10 +688,18 @@ export interface KeyUsage {
   cacheMisses: number;
   /** Conditional requests answered `304` via If-None-Match. */
   cacheNotModified: number;
+  /** Requests rejected because every pool member was ejected. */
+  poolExhaustedRejections: number;
 }
 
 /** Circuit-breaker state for one route, as exposed to operators. */
 export interface RouteCircuitSnapshot extends CircuitSnapshot {
+  route: string;
+  upstream: string;
+}
+
+/** Pool health for one pooled route, as exposed to operators. */
+export interface RoutePoolSnapshot extends PoolSnapshot {
   route: string;
   upstream: string;
 }
@@ -907,6 +960,8 @@ export class ApiGateway {
       skips: Record<CompressionSkipReason, number>;
     }
   >();
+  /** Live upstream pool per route prefix; absent = single upstream. */
+  private readonly poolsByRoute = new Map<string, UpstreamPool>();
   private readonly tracing: ResolvedTracingPolicy;
   private readonly tracingCounters = {
     propagated: 0,
@@ -1106,6 +1161,24 @@ export class ApiGateway {
         this.idempotencyByRoute.set(route.prefix, resolved);
         this.idempotencyStores.set(route.prefix, new IdempotencyStore(resolved));
       }
+      if (route.pool !== undefined) {
+        try {
+          const resolved = resolvePoolConfig(route.pool, `route ${route.prefix}`);
+          for (const member of resolved.members) {
+            if (typeof options.upstreams[member.upstream] !== "function") {
+              throw new GatewayConfigError(
+                `route ${route.prefix} pool references unknown upstream: ${member.upstream}`,
+              );
+            }
+          }
+          this.poolsByRoute.set(route.prefix, new UpstreamPool(resolved));
+        } catch (err) {
+          if (err instanceof PoolConfigError) {
+            throw new GatewayConfigError(err.message);
+          }
+          throw err;
+        }
+      }
     }
     // JWT track wiring fails closed both ways: a JWT route without a
     // verifier could never authenticate anyone, and a verifier with no
@@ -1178,6 +1251,14 @@ export class ApiGateway {
               ...(route.compression.contentTypes !== undefined
                 ? { contentTypes: [...route.compression.contentTypes] }
                 : {}),
+            },
+          }
+        : {}),
+      ...(route.pool !== undefined
+        ? {
+            pool: {
+              ...route.pool,
+              members: route.pool.members.map((m) => ({ ...m })),
             },
           }
         : {}),
@@ -1318,6 +1399,7 @@ export class ApiGateway {
       cacheHits: 0,
       cacheMisses: 0,
       cacheNotModified: 0,
+      poolExhaustedRejections: 0,
     });
     return {
       id,
@@ -1427,6 +1509,31 @@ export class ApiGateway {
     const breaker = this.breakers.get(routePrefix);
     if (breaker === undefined) return false;
     breaker.reset();
+    return true;
+  }
+
+  // ----------------------------------------------------------------- pools
+
+  /** Pool health for every pooled route, in route order. */
+  poolStates(): RoutePoolSnapshot[] {
+    const nowMs = this.now();
+    const out: RoutePoolSnapshot[] = [];
+    for (const route of this.routes) {
+      const pool = this.poolsByRoute.get(route.prefix);
+      if (pool === undefined) continue;
+      out.push({ route: route.prefix, upstream: route.upstream, ...pool.snapshot(nowMs) });
+    }
+    return out;
+  }
+
+  /**
+   * Force one route's pool members healthy with clean counters.
+   * Returns false when the route has no pool.
+   */
+  resetPool(routePrefix: string): boolean {
+    const pool = this.poolsByRoute.get(routePrefix);
+    if (pool === undefined) return false;
+    pool.reset();
     return true;
   }
 
@@ -2395,6 +2502,45 @@ export class ApiGateway {
       probe = acquired.probe;
     }
 
+    // 10b. Upstream pool exhaustion. Judged after the breaker (an
+    //     open breaker keeps its own named 503) and before the
+    //     token bucket, so a fully ejected pool fast-fails without
+    //     consuming a bucket token or quota. Cache hits and
+    //     idempotent replays above are still served: they never
+    //     needed a member. A member ejecting between this check
+    //     and selection (concurrent failures) lands on the same
+    //     named 503 at proxy time.
+    const pool = this.poolsByRoute.get(route.prefix);
+    const poolExhaustedResponse = (
+      baseHeaders: Record<string, string>,
+    ): GatewayResponse => {
+      const snap = pool!.snapshot(this.now());
+      const soonestMs = Math.min(
+        ...snap.members.map((m) => m.ejectionRemainingMs),
+      );
+      return errorResponse(
+        503,
+        "UPSTREAM_POOL_EXHAUSTED",
+        `every upstream pool member for ${route.prefix} is ejected; upstream temporarily unavailable`,
+        {
+          ...baseHeaders,
+          "retry-after": String(Math.max(1, Math.ceil(soonestMs / 1000))),
+          "x-pool-state": "exhausted",
+          "x-gateway-route": route.prefix,
+        },
+      );
+    };
+    if (pool !== undefined && pool.snapshot(this.now()).eligibleMembers === 0) {
+      releaseIdem();
+      if (probe) breaker?.releaseProbe();
+      if (usage !== undefined) usage.poolExhaustedRejections += 1;
+      this.record(key, method, path, route.prefix, 503, "upstream_pool_exhausted");
+      return poolExhaustedResponse({
+        ...versionHeaders,
+        ...quotaHeaders(quotaCheck.snapshot),
+      });
+    }
+
     // 11. Token bucket per (key, route).
     const limit = route.rateLimit ?? this.defaultRateLimit;
     const bucket = this.consumeToken(key.id, route.prefix, limit);
@@ -2426,22 +2572,48 @@ export class ApiGateway {
 
     // 12. Proxy to the upstream, applying the timeout/retry policy. The
     //    breaker and the abuse heuristics judge the final outcome only;
-    //    individual retry attempts do not multiply their samples.
-    const upstream = this.upstreams[route.upstream];
+    //    individual retry attempts do not multiply their samples. Pool
+    //    health is the exception: it judges every attempt, because a
+    //    member that just failed must accrue toward ejection even when
+    //    a retry on another member saves the request. Retries exclude
+    //    members already tried by this request; when no untried
+    //    eligible member remains, the last outcome stands.
     const upstreamPath =
       route.prefix === "/" ? path : path.slice(route.prefix.length) || "/";
     const maxRetries = resilience?.maxRetries ?? 0;
     const mayRetry = resilience !== undefined && isIdempotentMethod(method);
+    const triedMembers = new Set<string>();
+    let lastMember: string | undefined;
     let attempts = 0;
     let outcome: AttemptOutcome = { kind: "error" };
     for (;;) {
+      const memberName =
+        pool === undefined ? route.upstream : pool.select(this.now(), triedMembers);
+      if (memberName === undefined) {
+        if (attempts === 0) {
+          // Last member ejected between the step-10b check and
+          // selection. Same named 503; token and quota were
+          // already committed at admission.
+          releaseIdem();
+          if (probe) breaker?.releaseProbe();
+          if (usage !== undefined) usage.poolExhaustedRejections += 1;
+          this.record(key, method, path, route.prefix, 503, "upstream_pool_exhausted");
+          return poolExhaustedResponse(rateHeaders);
+        }
+        break;
+      }
+      if (attempts > 0 && usage !== undefined) usage.upstreamRetries += 1;
       attempts += 1;
+      triedMembers.add(memberName);
+      lastMember = memberName;
+      const upstream = this.upstreams[memberName]!;
       const traceCtx = this.traceStore.getStore();
-      outcome = await this.runAttempt(upstream!, resilience, {
+      outcome = await this.runAttempt(upstream, resilience, {
         method,
         path,
         upstreamPath,
         routePrefix: route.prefix,
+        upstreamName: memberName,
         // Forward a child context: same trace id, this hop's span id
         // as the upstream's parent. `tracestate` rides along untouched
         // in the copied headers.
@@ -2473,10 +2645,22 @@ export class ApiGateway {
           : {}),
       });
       const failed = outcome.kind !== "response" || outcome.response.status >= 500;
+      pool?.recordOutcome(memberName, !failed, this.now());
       if (!failed || !mayRetry || attempts > maxRetries) break;
-      if (usage !== undefined) usage.upstreamRetries += 1;
+      if (
+        pool !== undefined &&
+        !pool
+          .snapshot(this.now())
+          .members.some((m) => m.state !== "ejected" && !triedMembers.has(m.upstream))
+      ) {
+        break;
+      }
       await this.sleep(retryDelayMs(resilience, attempts - 1, this.random));
     }
+    const poolHeaders: Record<string, string> =
+      pool === undefined || lastMember === undefined
+        ? {}
+        : { "x-upstream-member": lastMember };
 
     // Computed after the outcome is recorded, so the header reflects the
     // state this very response may have just changed (e.g. tripped open).
@@ -2501,6 +2685,7 @@ export class ApiGateway {
       return errorResponse(504, "UPSTREAM_TIMEOUT", "upstream request timed out", {
         ...rateHeaders,
         ...circuitHeadersNow(),
+        ...poolHeaders,
       });
     }
     if (outcome.kind === "error") {
@@ -2515,6 +2700,7 @@ export class ApiGateway {
       return errorResponse(502, "UPSTREAM_ERROR", "upstream request failed", {
         ...rateHeaders,
         ...circuitHeadersNow(),
+        ...poolHeaders,
       });
     }
 
@@ -2618,6 +2804,7 @@ export class ApiGateway {
             ...circuitHeadersNow(),
             ...idemHeaders,
             ...cacheHeaders,
+            ...poolHeaders,
           },
           body: "",
         };
@@ -2631,6 +2818,7 @@ export class ApiGateway {
         ...circuitHeadersNow(),
         ...idemHeaders,
         ...cacheHeaders,
+        ...poolHeaders,
       },
       body: responseBody,
     };
@@ -2787,6 +2975,7 @@ export class ApiGateway {
         cacheHits: 0,
         cacheMisses: 0,
         cacheNotModified: 0,
+        poolExhaustedRejections: 0,
       };
       this.usage.set(principal.id, usage);
     }
@@ -2874,6 +3063,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "circuits" && method === "GET") {
       return jsonResponse(200, { circuits: this.circuitStates() });
+    }
+    if (segments.length === 2 && segments[1] === "pools" && method === "GET") {
+      return jsonResponse(200, { pools: this.poolStates() });
     }
     if (segments.length === 2 && segments[1] === "idempotency" && method === "GET") {
       return jsonResponse(200, { idempotency: this.idempotencyStats() });

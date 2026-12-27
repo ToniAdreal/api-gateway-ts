@@ -515,6 +515,12 @@ export interface OpenApiRoute {
   /** Presence enables 503/504 gateway responses in the spec. */
   resilience?: { timeoutMs?: number };
   /**
+   * Presence enables the pool-exhaustion 503 in the spec: every
+   * pool member ejected answers `UPSTREAM_POOL_EXHAUSTED`,
+   * distinct from the breaker's `CIRCUIT_OPEN`.
+   */
+  pool?: { members: { upstream: string }[] };
+  /**
    * Presence declares the `Idempotency-Key` header parameter plus the
    * 409/422 dedupe responses in the spec.
    */
@@ -702,11 +708,20 @@ export function generateOpenApi(
           "Rate limit exceeded (RATE_LIMITED), or tenant quota exceeded (QUOTA_EXCEEDED) when tenant quotas are configured.",
         );
         responses["502"] = errorResponse("Upstream request failed (UPSTREAM_ERROR).");
-        if (route.resilience !== undefined) {
+        if (route.resilience !== undefined || route.pool !== undefined) {
+          const causes: string[] = [];
+          if (route.resilience !== undefined) {
+            causes.push("circuit breaker open for this route (CIRCUIT_OPEN)");
+          }
+          if (route.pool !== undefined) {
+            causes.push(
+              "every upstream pool member ejected (UPSTREAM_POOL_EXHAUSTED)",
+            );
+          }
           responses["503"] = errorResponse(
-            "Circuit breaker open for this route (CIRCUIT_OPEN).",
+            `Upstream temporarily unavailable: ${causes.join(", or ")}.`,
           );
-          if (route.resilience.timeoutMs !== undefined) {
+          if (route.resilience?.timeoutMs !== undefined) {
             responses["504"] = errorResponse("Upstream request timed out (UPSTREAM_TIMEOUT).");
           }
         }
