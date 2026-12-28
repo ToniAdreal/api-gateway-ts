@@ -97,7 +97,7 @@ test("wrong API key is 401", async () => {
   assert.equal(api.calls.length, 0);
 });
 
-test("revoked API key is 401, indistinguishable from unknown", async () => {
+test("revoked API key is 401 KEY_REVOKED, named for its holder", async () => {
   const clock = new FakeClock();
   const { gateway, api } = makeGateway(clock);
   const key = gateway.addKey({ apiKey: KEY_A, allowedPrefixes: ["/api"] });
@@ -108,7 +108,7 @@ test("revoked API key is 401, indistinguishable from unknown", async () => {
     headers: { "x-api-key": KEY_A },
   });
   assert.equal(res.status, 401);
-  assert.equal(errorCode(res), "UNAUTHORIZED");
+  assert.equal(errorCode(res), "KEY_REVOKED");
   assert.equal(api.calls.length, 0);
 });
 
@@ -316,6 +316,8 @@ test("usage counters are exact across outcomes", async () => {
     cacheMisses: 0,
     cacheNotModified: 0,
     poolExhaustedRejections: 0,
+    revokedKeyRejections: 0,
+    rotatedOutKeyRejections: 0,
   });
 });
 

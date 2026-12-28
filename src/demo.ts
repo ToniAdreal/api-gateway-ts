@@ -474,6 +474,39 @@ async function main(): Promise<void> {
   }
   console.log(`pool states: ${JSON.stringify(gateway.poolStates())}`);
 
+  nowMs += 11_000; // let the burst window lapse before the rotation walkthrough
+  console.log("== API key rotation: key-b rotates with a 60s dual-key grace window ==");
+  const rotatedB = gateway.rotateKey(keyB.id, { graceMs: 60_000 })!;
+  console.log(
+    `rotated   ${keyB.id} -> ${rotatedB.id} (same principal ${rotatedB.principalId}, grace until +60s)`,
+  );
+  for (const [label, secret] of [
+    ["key-b-old", keyB.apiKey],
+    ["key-b-new", rotatedB.apiKey],
+  ] as const) {
+    const res = await gateway.handle({
+      method: "GET",
+      path: "/billing/invoices",
+      headers: { "x-api-key": secret },
+    });
+    console.log(`${label} GET /billing/invoices -> ${res.status} (grace window)`);
+  }
+  nowMs += 61_000;
+  console.log("-- fake clock +61s: grace window closed --");
+  const rotatedOut = await gateway.handle({
+    method: "GET",
+    path: "/billing/invoices",
+    headers: { "x-api-key": keyB.apiKey },
+  });
+  console.log(`key-b-old GET /billing/invoices -> ${rotatedOut.status} ${rotatedOut.body}`);
+  const successor = await gateway.handle({
+    method: "GET",
+    path: "/billing/invoices",
+    headers: { "x-api-key": rotatedB.apiKey },
+  });
+  console.log(`key-b-new GET /billing/invoices -> ${successor.status}`);
+  console.log(`key hygiene totals: ${JSON.stringify(gateway.keyHygiene().totals)}`);
+
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({
     method: "GET",

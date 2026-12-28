@@ -267,6 +267,11 @@ export {
  *
  * 1. API-key auth — keys are stored only as SHA-256 hashes, compared in
  *    constant time, and bound to the route prefixes they may call.
+ *    Rotation mints a successor credential under the same principal
+ *    (metering, buckets, bans, and quota attribution do not move) and
+ *    keeps the predecessor valid for a bounded grace window; after it,
+ *    the old key is `401 KEY_ROTATED_OUT`, and a revoked key is
+ *    `401 KEY_REVOKED` — both named and counted, unlike an unknown key.
  * 2. Rate limiting — a token bucket per (key, route) pair with refill math
  *    driven by an injectable clock, so tests advance time instead of
  *    sleeping. Over-limit requests get 429 + `Retry-After`.
@@ -393,6 +398,12 @@ export interface UpstreamRequest {
    * The same id keys metering, rate-limit buckets, and bans.
    */
   keyId: string;
+  /**
+   * Credential id that authenticated (API-key track only). Equals
+   * `keyId` for an original key; after rotation the successor has
+   * its own credential id under the same principal `keyId`.
+   */
+  credentialId?: string;
   /** Tenant the caller belongs to (`default` when unassigned). */
   tenantId: string;
   /** Which credential track authenticated the request. */
@@ -690,6 +701,10 @@ export interface KeyUsage {
   cacheNotModified: number;
   /** Requests rejected because every pool member was ejected. */
   poolExhaustedRejections: number;
+  /** Requests presenting this principal's revoked credential. */
+  revokedKeyRejections: number;
+  /** Requests presenting a credential past its rotation grace window. */
+  rotatedOutKeyRejections: number;
 }
 
 /** Circuit-breaker state for one route, as exposed to operators. */
@@ -722,6 +737,13 @@ export interface UsageLogEntry {
 
 export interface CreatedKey {
   id: string;
+  /**
+   * Metering identity this credential authenticates as. A freshly
+   * created key is its own principal; a rotation successor inherits
+   * the predecessor's principal, so usage, rate-limit buckets, bans,
+   * and tenant quota attribution survive the rotation unchanged.
+   */
+  principalId: string;
   tenantId: string;
   /** Plaintext key, returned exactly once. Only its hash is stored. */
   apiKey: string;
@@ -730,14 +752,93 @@ export interface CreatedKey {
   createdAt: number;
 }
 
+/**
+ * Lifecycle of one credential. `grace` is a rotated predecessor still
+ * inside its dual-key window; at the exact `graceUntil` instant it
+ * becomes `rotated-out`. `revoked` wins over both.
+ */
+export type KeyStatus = "active" | "grace" | "rotated-out" | "revoked";
+
 export interface KeyInfo {
   id: string;
+  principalId: string;
   label: string;
   tenantId: string;
   allowedPrefixes: string[];
   createdAt: number;
   revoked: boolean;
+  status: KeyStatus;
+  /** Last request this credential authenticated; null when never used. */
+  lastUsedAt: number | null;
+  /** Requests this credential authenticated (accepted as the caller). */
+  useCount: number;
+  /** Requests rejected because this credential was revoked/rotated out. */
+  rejectionCount: number;
+  /** When rotation minted its successor; null when never rotated. */
+  rotatedAt: number | null;
+  /** End of the dual-key grace window (exclusive); null when never rotated. */
+  graceUntil: number | null;
+  /** Successor credential id minted by rotation; null when never rotated. */
+  replacedById: string | null;
+  /** Predecessor credential id this key replaced; null for original keys. */
+  replacesId: string | null;
+  revokedAt: number | null;
 }
+
+export interface RotateKeyOptions {
+  /**
+   * Dual-key grace window for the predecessor, in milliseconds
+   * (default 24h, max 30d, 0 ends the old key immediately). The old
+   * key authenticates strictly before `now + graceMs` and is
+   * `KEY_ROTATED_OUT` at or after that instant.
+   */
+  graceMs?: number;
+  /** Caller-supplied successor secret; generated (`gwk_…`) when omitted. */
+  apiKey?: string;
+}
+
+export interface RotatedKey extends CreatedKey {
+  previousKeyId: string;
+  rotatedAt: number;
+  graceUntil: number;
+}
+
+export interface KeyHygieneEntry extends KeyInfo {
+  /** Milliseconds since creation, at report time. */
+  ageMs: number;
+  /** Milliseconds since last use (or creation when never used). */
+  idleMs: number;
+  /**
+   * Live (`active`/`grace`) and idle for at least the report's
+   * `staleAfterMs` — a candidate for rotation or revocation.
+   * Revoked and rotated-out credentials are never stale; they are
+   * already dead.
+   */
+  stale: boolean;
+}
+
+export interface KeyHygieneReport {
+  generatedAt: number;
+  staleAfterMs: number;
+  totals: {
+    credentials: number;
+    principals: number;
+    active: number;
+    grace: number;
+    rotatedOut: number;
+    revoked: number;
+    stale: number;
+    neverUsed: number;
+  };
+  keys: KeyHygieneEntry[];
+}
+
+/** Default dual-key grace window when rotating: 24 hours. */
+export const DEFAULT_KEY_ROTATION_GRACE_MS = 24 * 60 * 60 * 1000;
+/** Longest accepted grace window: 30 days. */
+export const MAX_KEY_ROTATION_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
+/** Default idle threshold for the stale-key report: 90 days. */
+export const DEFAULT_STALE_KEY_AFTER_MS = 90 * 24 * 60 * 60 * 1000;
 
 export class GatewayConfigError extends Error {
   constructor(message: string) {
@@ -748,12 +849,21 @@ export class GatewayConfigError extends Error {
 
 interface KeyRecord {
   id: string;
+  principalId: string;
   label: string;
   tenantId: string;
   keyHashHex: string;
   allowedPrefixes: string[];
   createdAt: number;
   revoked: boolean;
+  revokedAt: number | null;
+  rotatedAt: number | null;
+  graceUntil: number | null;
+  replacedById: string | null;
+  replacesId: string | null;
+  lastUsedAt: number | null;
+  useCount: number;
+  rejectionCount: number;
 }
 
 /**
@@ -794,6 +904,47 @@ const DEFAULT_ABUSE: AbuseConfig = {
   errorMinSamples: 10,
   banDurationMs: 300_000,
 };
+
+function keyStatusOf(record: KeyRecord, nowMs: number): KeyStatus {
+  if (record.revoked) return "revoked";
+  if (record.graceUntil !== null) {
+    return nowMs < record.graceUntil ? "grace" : "rotated-out";
+  }
+  return "active";
+}
+
+function keyInfoOf(record: KeyRecord, nowMs: number): KeyInfo {
+  return {
+    id: record.id,
+    principalId: record.principalId,
+    label: record.label,
+    tenantId: record.tenantId,
+    allowedPrefixes: [...record.allowedPrefixes],
+    createdAt: record.createdAt,
+    revoked: record.revoked,
+    status: keyStatusOf(record, nowMs),
+    lastUsedAt: record.lastUsedAt,
+    useCount: record.useCount,
+    rejectionCount: record.rejectionCount,
+    rotatedAt: record.rotatedAt,
+    graceUntil: record.graceUntil,
+    replacedById: record.replacedById,
+    replacesId: record.replacesId,
+    revokedAt: record.revokedAt,
+  };
+}
+
+function createdKeyOf(record: KeyRecord, apiKey: string): CreatedKey {
+  return {
+    id: record.id,
+    principalId: record.principalId,
+    tenantId: record.tenantId,
+    apiKey,
+    label: record.label,
+    allowedPrefixes: [...record.allowedPrefixes],
+    createdAt: record.createdAt,
+  };
+}
 
 function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
@@ -1338,6 +1489,52 @@ export class ApiGateway {
     /** Tenant this key bills against. Defaults to the `default` tenant. */
     tenantId?: string;
   }): CreatedKey {
+    const record = this.insertKey(input);
+    this.usage.set(record.principalId, {
+      keyId: record.principalId,
+      label: record.label,
+      tenantId: record.tenantId,
+      authType: "api-key",
+      totalRequests: 0,
+      proxied: 0,
+      rateLimited: 0,
+      forbidden: 0,
+      bannedRejections: 0,
+      upstreamErrors: 0,
+      circuitOpenRejections: 0,
+      upstreamRetries: 0,
+      upstreamTimeouts: 0,
+      schemaViolations: 0,
+      idempotentReplays: 0,
+      idempotencyConflicts: 0,
+      quotaRejections: 0,
+      scopeRejections: 0,
+      deprecatedCalls: 0,
+      sunsetRejections: 0,
+      cacheHits: 0,
+      cacheMisses: 0,
+      cacheNotModified: 0,
+      poolExhaustedRejections: 0,
+      revokedKeyRejections: 0,
+      rotatedOutKeyRejections: 0,
+    });
+    return createdKeyOf(record, input.apiKey);
+  }
+
+  /**
+   * Register one credential. Without `principalId` the credential is
+   * its own principal (a fresh key); rotation passes the
+   * predecessor's principal so enforcement state carries over.
+   */
+  private insertKey(input: {
+    apiKey: string;
+    allowedPrefixes: string[];
+    label?: string;
+    id?: string;
+    tenantId?: string;
+    principalId?: string;
+    replacesId?: string;
+  }): KeyRecord {
     if (typeof input.apiKey !== "string" || input.apiKey.length < 8) {
       throw new GatewayConfigError("apiKey must be a string of at least 8 characters");
     }
@@ -1367,48 +1564,24 @@ export class ApiGateway {
     }
     const record: KeyRecord = {
       id,
+      principalId: input.principalId ?? id,
       label: input.label ?? "",
       tenantId,
       keyHashHex,
       allowedPrefixes,
       createdAt: this.now(),
       revoked: false,
+      revokedAt: null,
+      rotatedAt: null,
+      graceUntil: null,
+      replacedById: null,
+      replacesId: input.replacesId ?? null,
+      lastUsedAt: null,
+      useCount: 0,
+      rejectionCount: 0,
     };
     this.keys.set(id, record);
-    this.usage.set(id, {
-      keyId: id,
-      label: record.label,
-      tenantId,
-      authType: "api-key",
-      totalRequests: 0,
-      proxied: 0,
-      rateLimited: 0,
-      forbidden: 0,
-      bannedRejections: 0,
-      upstreamErrors: 0,
-      circuitOpenRejections: 0,
-      upstreamRetries: 0,
-      upstreamTimeouts: 0,
-      schemaViolations: 0,
-      idempotentReplays: 0,
-      idempotencyConflicts: 0,
-      quotaRejections: 0,
-      scopeRejections: 0,
-      deprecatedCalls: 0,
-      sunsetRejections: 0,
-      cacheHits: 0,
-      cacheMisses: 0,
-      cacheNotModified: 0,
-      poolExhaustedRejections: 0,
-    });
-    return {
-      id,
-      tenantId,
-      apiKey: input.apiKey,
-      label: record.label,
-      allowedPrefixes: [...allowedPrefixes],
-      createdAt: record.createdAt,
-    };
+    return record;
   }
 
   /** Generate a fresh API key (`gwk_…`) and register it. */
@@ -1427,30 +1600,138 @@ export class ApiGateway {
     return created;
   }
 
-  /** Revoke a key. Returns false when the id is unknown. */
+  /**
+   * Rotate a credential: mint a successor under the same principal
+   * (same tenant, label, and route permissions; metering, buckets,
+   * bans, and quota attribution unchanged) and keep the predecessor
+   * valid for the grace window, so clients can swap secrets without
+   * downtime. At or after `graceUntil` the predecessor is rejected
+   * `401 KEY_ROTATED_OUT`. Rotating a revoked or already-rotated
+   * credential fails closed — rotate the current successor instead.
+   * Returns undefined when the id is unknown.
+   */
+  rotateKey(id: string, options: RotateKeyOptions = {}): RotatedKey | undefined {
+    const previous = this.keys.get(id);
+    if (previous === undefined) return undefined;
+    const graceMs = options.graceMs ?? DEFAULT_KEY_ROTATION_GRACE_MS;
+    if (
+      typeof graceMs !== "number" ||
+      !Number.isFinite(graceMs) ||
+      graceMs < 0 ||
+      graceMs > MAX_KEY_ROTATION_GRACE_MS
+    ) {
+      throw new GatewayConfigError(
+        `graceMs must be a finite number in [0, ${MAX_KEY_ROTATION_GRACE_MS}]`,
+      );
+    }
+    if (previous.revoked) {
+      throw new GatewayConfigError(`key ${id} is revoked and cannot be rotated`);
+    }
+    if (previous.replacedById !== null) {
+      throw new GatewayConfigError(
+        `key ${id} was already rotated to ${previous.replacedById}; rotate the successor`,
+      );
+    }
+    const apiKey = options.apiKey ?? `gwk_${randomBytes(24).toString("base64url")}`;
+    // Insert first: a rejected successor secret must leave the
+    // predecessor untouched (no half-rotated state).
+    const successor = this.insertKey({
+      apiKey,
+      allowedPrefixes: [...previous.allowedPrefixes],
+      label: previous.label,
+      tenantId: previous.tenantId,
+      principalId: previous.principalId,
+      replacesId: previous.id,
+    });
+    const rotatedAt = this.now();
+    previous.rotatedAt = rotatedAt;
+    previous.graceUntil = rotatedAt + graceMs;
+    previous.replacedById = successor.id;
+    return {
+      ...createdKeyOf(successor, apiKey),
+      previousKeyId: previous.id,
+      rotatedAt,
+      graceUntil: previous.graceUntil,
+    };
+  }
+
+  /**
+   * Revoke a credential, effective on the next request. Returns
+   * false when the id is unknown; revoking twice keeps the first
+   * `revokedAt`. Other credentials of the same principal (a rotation
+   * successor, say) are unaffected — revoke each leaked secret.
+   */
   revokeKey(id: string): boolean {
     const record = this.keys.get(id);
     if (record === undefined) return false;
-    record.revoked = true;
+    if (!record.revoked) {
+      record.revoked = true;
+      record.revokedAt = this.now();
+    }
     return true;
   }
 
   /** Key metadata. Never includes plaintext keys or hashes. */
   listKeys(): KeyInfo[] {
-    return [...this.keys.values()].map((k) => ({
-      id: k.id,
-      label: k.label,
-      tenantId: k.tenantId,
-      allowedPrefixes: [...k.allowedPrefixes],
-      createdAt: k.createdAt,
-      revoked: k.revoked,
-    }));
+    const nowMs = this.now();
+    return [...this.keys.values()].map((k) => keyInfoOf(k, nowMs));
+  }
+
+  /**
+   * Key-hygiene snapshot for operators: every credential's status,
+   * last use, and idle time, with live-but-idle credentials flagged
+   * stale at `staleAfterMs` (default 90 days; idle exactly at the
+   * threshold counts as stale). Never includes plaintext or hashes.
+   */
+  keyHygiene(options: { staleAfterMs?: number } = {}): KeyHygieneReport {
+    const staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_KEY_AFTER_MS;
+    if (!isPositiveFinite(staleAfterMs)) {
+      throw new GatewayConfigError("staleAfterMs must be a positive finite number");
+    }
+    const nowMs = this.now();
+    const keys: KeyHygieneEntry[] = [...this.keys.values()].map((k) => {
+      const info = keyInfoOf(k, nowMs);
+      const idleMs = Math.max(0, nowMs - (k.lastUsedAt ?? k.createdAt));
+      return {
+        ...info,
+        ageMs: Math.max(0, nowMs - k.createdAt),
+        idleMs,
+        stale:
+          (info.status === "active" || info.status === "grace") && idleMs >= staleAfterMs,
+      };
+    });
+    const count = (status: KeyStatus): number =>
+      keys.filter((k) => k.status === status).length;
+    return {
+      generatedAt: nowMs,
+      staleAfterMs,
+      totals: {
+        credentials: keys.length,
+        principals: new Set(keys.map((k) => k.principalId)).size,
+        active: count("active"),
+        grace: count("grace"),
+        rotatedOut: count("rotated-out"),
+        revoked: count("revoked"),
+        stale: keys.filter((k) => k.stale).length,
+        neverUsed: keys.filter((k) => k.lastUsedAt === null).length,
+      },
+      keys,
+    };
   }
 
   // ------------------------------------------------------------- metering
 
+  /**
+   * Counters for a principal id, or for any credential id belonging
+   * to that principal (a rotation successor resolves to the shared
+   * counters its predecessor accumulated).
+   */
   usageFor(keyId: string): KeyUsage | undefined {
-    const u = this.usage.get(keyId);
+    const direct = this.usage.get(keyId);
+    if (direct !== undefined) return { ...direct };
+    const credential = this.keys.get(keyId);
+    if (credential === undefined) return undefined;
+    const u = this.usage.get(credential.principalId);
     return u === undefined ? undefined : { ...u };
   }
 
@@ -1590,9 +1871,20 @@ export class ApiGateway {
     if (!this.quotas.has(tenantId)) return undefined;
     const usage = this.quotas.usage(tenantId, this.now());
     const usedByKey = new Map(usage.keys.map((k) => [k.keyId, k.used]));
-    const keys = [...this.keys.values()]
-      .filter((k) => k.tenantId === tenantId)
-      .map((k) => ({ keyId: k.id, used: usedByKey.get(k.id) ?? 0 }));
+    // One row per principal: rotation successors share their
+    // predecessor's quota attribution, so listing both credentials
+    // would double-count the same admitted requests.
+    const principalIds = [
+      ...new Set(
+        [...this.keys.values()]
+          .filter((k) => k.tenantId === tenantId)
+          .map((k) => k.principalId),
+      ),
+    ];
+    const keys = principalIds.map((keyId) => ({
+      keyId,
+      used: usedByKey.get(keyId) ?? 0,
+    }));
     // JWT principals (`jwt:<sub>`) admit against the tenant too; they
     // have no key record, so append any tracker ids not already listed.
     const listed = new Set(keys.map((k) => k.keyId));
@@ -1996,7 +2288,7 @@ export class ApiGateway {
     const body = req.body ?? "";
 
     if (path === "/admin" || path.startsWith("/admin/")) {
-      return this.handleAdmin(method, path, headers, body);
+      return this.handleAdmin(method, path, headers, body, rawPath.split("?")[1] ?? "");
     }
 
     // The generated OpenAPI document is public documentation surface:
@@ -2013,12 +2305,19 @@ export class ApiGateway {
     //    never 404. Both presented credentials are authenticated
     //    independently; an invalid credential of the other kind never
     //    poisons a valid one (a garbage Bearer header on an API-key
-    //    route is ignored, and vice versa). Unknown, missing, and
-    //    revoked API keys are indistinguishable.
+    //    route is ignored, and vice versa). A missing or unknown key
+    //    is a plain 401 UNAUTHORIZED; a recognized but dead credential
+    //    is named (KEY_REVOKED / KEY_ROTATED_OUT) and counted, so a
+    //    client still holding a rotated-out secret learns to swap it
+    //    instead of debugging a generic auth failure. Only a caller
+    //    already holding the exact secret learns this — there is no
+    //    enumeration oracle for keys the caller does not possess.
     const route = this.matchRoute(path);
     const presentedKey = headers["x-api-key"];
-    const keyRecord =
-      presentedKey === undefined ? undefined : this.authenticate(presentedKey);
+    const keyAuth =
+      presentedKey === undefined ? {} : this.authenticate(presentedKey);
+    const keyRecord = keyAuth.record;
+    const deadKey = keyAuth.dead;
     const bearer = parseBearerToken(headers["authorization"]);
     let identity: JwtIdentity | undefined;
     let jwtFailure: { code: string; message: string } | undefined;
@@ -2049,7 +2348,7 @@ export class ApiGateway {
       keyRecord === undefined
         ? undefined
         : {
-            id: keyRecord.id,
+            id: keyRecord.principalId,
             tenantId: keyRecord.tenantId,
             kind: "api-key",
             keyRecord,
@@ -2067,6 +2366,9 @@ export class ApiGateway {
     if (route === undefined) {
       const principal = keyPrincipal ?? jwtPrincipal;
       if (principal === undefined) {
+        if (deadKey !== undefined) {
+          return this.rejectDeadKey(deadKey, method, path, null);
+        }
         if (jwtFailure !== undefined) {
           this.record(null, method, path, null, 401, "jwt_rejected");
           return jwtErrorResponse(jwtFailure);
@@ -2075,6 +2377,7 @@ export class ApiGateway {
         return errorResponse(401, "UNAUTHORIZED", "missing or invalid credentials");
       }
       this.touchUsage(principal).totalRequests += 1;
+      if (principal.keyRecord !== undefined) this.markKeyUse(principal.keyRecord);
       this.record(principal, method, path, null, 404, "no_route");
       return errorResponse(404, "NO_ROUTE", `no route matches ${path}`);
     }
@@ -2093,6 +2396,9 @@ export class ApiGateway {
           ? jwtPrincipal
           : (keyPrincipal ?? jwtPrincipal);
     if (principal === undefined) {
+      if (authMode !== "jwt" && deadKey !== undefined) {
+        return this.rejectDeadKey(deadKey, method, path, route.prefix);
+      }
       if (authMode !== "api-key" && bearer !== undefined && jwtFailure !== undefined) {
         this.record(null, method, path, route.prefix, 401, "jwt_rejected");
         return jwtErrorResponse(jwtFailure);
@@ -2123,6 +2429,7 @@ export class ApiGateway {
     }
     const usage = this.touchUsage(principal);
     usage.totalRequests += 1;
+    if (principal.keyRecord !== undefined) this.markKeyUse(principal.keyRecord);
     // Downstream enforcement keys on the principal id/tenant for both
     // tracks; `key` is that principal.
     const key = principal;
@@ -2638,6 +2945,7 @@ export class ApiGateway {
           : {}),
         body,
         keyId: key.id,
+        ...(key.keyRecord !== undefined ? { credentialId: key.keyRecord.id } : {}),
         tenantId: key.tenantId,
         authType: key.kind,
         ...(key.identity?.subject !== undefined
@@ -2860,13 +3168,68 @@ export class ApiGateway {
 
   // -------------------------------------------------------------- internals
 
-  private authenticate(presented: string): KeyRecord | undefined {
+  /**
+   * Resolve a presented secret to its credential. A recognized but
+   * dead credential (revoked, or rotated out past its grace window)
+   * comes back as `dead` so the caller can answer a named, counted
+   * rejection; an unrecognized secret is simply absent.
+   */
+  private authenticate(presented: string): {
+    record?: KeyRecord;
+    dead?: { record: KeyRecord; code: "KEY_REVOKED" | "KEY_ROTATED_OUT" };
+  } {
     let matched: KeyRecord | undefined;
     for (const record of this.keys.values()) {
       if (hashEquals(record.keyHashHex, presented)) matched = record;
     }
-    if (matched === undefined || matched.revoked) return undefined;
-    return matched;
+    if (matched === undefined) return {};
+    const status = keyStatusOf(matched, this.now());
+    if (status === "revoked") return { dead: { record: matched, code: "KEY_REVOKED" } };
+    if (status === "rotated-out") {
+      return { dead: { record: matched, code: "KEY_ROTATED_OUT" } };
+    }
+    return { record: matched };
+  }
+
+  private markKeyUse(record: KeyRecord): void {
+    record.lastUsedAt = this.now();
+    record.useCount += 1;
+  }
+
+  /** Named, counted 401 for a recognized dead credential. */
+  private rejectDeadKey(
+    dead: { record: KeyRecord; code: "KEY_REVOKED" | "KEY_ROTATED_OUT" },
+    method: string,
+    path: string,
+    route: string | null,
+  ): GatewayResponse {
+    const { record, code } = dead;
+    record.rejectionCount += 1;
+    const principal: Principal = {
+      id: record.principalId,
+      tenantId: record.tenantId,
+      kind: "api-key",
+      keyRecord: record,
+    };
+    const usage = this.touchUsage(principal);
+    usage.totalRequests += 1;
+    if (code === "KEY_REVOKED") usage.revokedKeyRejections += 1;
+    else usage.rotatedOutKeyRejections += 1;
+    this.record(
+      principal,
+      method,
+      path,
+      route,
+      401,
+      code === "KEY_REVOKED" ? "key_revoked" : "key_rotated_out",
+    );
+    return errorResponse(
+      401,
+      code,
+      code === "KEY_REVOKED"
+        ? "this API key has been revoked"
+        : "this API key was rotated out; use its successor",
+    );
   }
 
   private matchRoute(path: string): RouteConfig | undefined {
@@ -2976,6 +3339,8 @@ export class ApiGateway {
         cacheMisses: 0,
         cacheNotModified: 0,
         poolExhaustedRejections: 0,
+        revokedKeyRejections: 0,
+        rotatedOutKeyRejections: 0,
       };
       this.usage.set(principal.id, usage);
     }
@@ -3019,6 +3384,7 @@ export class ApiGateway {
     path: string,
     headers: Record<string, string>,
     body: string,
+    query: string,
   ): GatewayResponse {
     if (this.adminKeyHashHex === undefined) {
       return errorResponse(404, "ADMIN_DISABLED", "admin endpoints are not enabled");
@@ -3040,6 +3406,33 @@ export class ApiGateway {
         return errorResponse(404, "NOT_FOUND", `unknown key id: ${id}`);
       }
       return jsonResponse(200, { id, revoked: true });
+    }
+    if (
+      segments.length === 3 &&
+      segments[1] === "keys" &&
+      segments[2] === "hygiene" &&
+      method === "GET"
+    ) {
+      const raw = new URLSearchParams(query).get("staleAfterMs");
+      try {
+        return jsonResponse(
+          200,
+          this.keyHygiene(raw === null ? {} : { staleAfterMs: Number(raw) }),
+        );
+      } catch (err) {
+        if (err instanceof GatewayConfigError) {
+          return errorResponse(400, "VALIDATION", err.message);
+        }
+        throw err;
+      }
+    }
+    if (
+      segments.length === 4 &&
+      segments[1] === "keys" &&
+      segments[3] === "rotate" &&
+      method === "POST"
+    ) {
+      return this.adminRotateKey(segments[2]!, body);
     }
     if (segments.length === 2 && segments[1] === "usage" && method === "GET") {
       return jsonResponse(200, { keys: this.allUsage() });
@@ -3096,6 +3489,52 @@ export class ApiGateway {
       return jsonResponse(200, { keyId: id, unbanned: true });
     }
     return errorResponse(404, "NOT_FOUND", `no admin endpoint matches ${method} ${path}`);
+  }
+
+  private adminRotateKey(id: string, body: string): GatewayResponse {
+    let options: RotateKeyOptions = {};
+    if (body.trim().length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        return errorResponse(400, "INVALID_JSON", "request body is not valid JSON");
+      }
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        return errorResponse(400, "VALIDATION", "request body must be a JSON object");
+      }
+      const obj = parsed as Record<string, unknown>;
+      for (const field of Object.keys(obj)) {
+        if (field !== "graceMs" && field !== "apiKey") {
+          return errorResponse(400, "VALIDATION", `unknown field: ${field}`);
+        }
+      }
+      if (obj["graceMs"] !== undefined) {
+        if (typeof obj["graceMs"] !== "number") {
+          return errorResponse(400, "VALIDATION", "graceMs must be a number when set");
+        }
+        options = { ...options, graceMs: obj["graceMs"] };
+      }
+      if (obj["apiKey"] !== undefined) {
+        if (typeof obj["apiKey"] !== "string") {
+          return errorResponse(400, "VALIDATION", "apiKey must be a string when set");
+        }
+        options = { ...options, apiKey: obj["apiKey"] };
+      }
+    }
+    try {
+      const rotated = this.rotateKey(id, options);
+      if (rotated === undefined) {
+        return errorResponse(404, "NOT_FOUND", `unknown key id: ${id}`);
+      }
+      return jsonResponse(201, rotated);
+    } catch (err) {
+      if (err instanceof GatewayConfigError) {
+        const conflict = err.message.includes("already") || err.message.includes("revoked");
+        return errorResponse(conflict ? 409 : 400, conflict ? "KEY_EXISTS" : "VALIDATION", err.message);
+      }
+      throw err;
+    }
   }
 
   private adminCreateKey(body: string): GatewayResponse {
