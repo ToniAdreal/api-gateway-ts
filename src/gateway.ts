@@ -11,6 +11,15 @@ import {
   type SchemaViolation,
 } from "./openapi.js";
 import {
+  ContractConfigError,
+  resolveContract,
+  validateContract,
+  type ContractRouteStats,
+  type CoercedParameters,
+  type ResolvedContract,
+  type RouteParameter,
+} from "./contract.js";
+import {
   CircuitBreaker,
   DEFAULT_RESILIENCE,
   isIdempotentMethod,
@@ -229,6 +238,18 @@ export {
   type SchemaViolation,
 } from "./openapi.js";
 
+export {
+  ContractConfigError,
+  resolveContract,
+  validateContract,
+  type ContractRouteStats,
+  type ContractViolation,
+  type CoercedParameters,
+  type ParameterLocation,
+  type ResolvedContract,
+  type ResolvedRouteParameter,
+  type RouteParameter,
+} from "./contract.js";
 export {
   CircuitBreaker,
   DEFAULT_RESILIENCE,
@@ -457,6 +478,12 @@ export interface UpstreamRequest {
   spanId?: string;
   /** Sampled flag propagated from the caller (or the gateway default). */
   traceSampled?: boolean;
+  /**
+   * Coerced contract parameters for routes declaring `parameters`:
+   * query/header values already type-checked against the route
+   * contract, defaults filled. Absent on routes without a contract.
+   */
+  parameters?: CoercedParameters;
 }
 
 export interface UpstreamResponse {
@@ -524,6 +551,23 @@ export interface RouteConfig {
    * fails validation.
    */
   requestSchema?: JsonSchema;
+  /**
+   * Optional query/header parameter contract (see `contract.ts`).
+   * Every request is coerced and validated against it after auth,
+   * permission, and the version gate, before idempotency replay,
+   * cache, quota, breaker, and bucket; violations get
+   * `422 CONTRACT_VIOLATION` with per-parameter paths and the
+   * upstream is never called. The same declaration is emitted as
+   * the operation's `parameters` in the generated OpenAPI document,
+   * and coerced values reach the handler as `req.parameters`.
+   */
+  parameters?: RouteParameter[];
+  /**
+   * Reject query parameters the route contract does not declare
+   * (`unknownParameter` violations) instead of ignoring them.
+   * Meaningful with or without `parameters`.
+   */
+  strictQueryParameters?: boolean;
   /**
    * Optional Idempotency-Key dedupe for this route (merged over the
    * gateway-level `idempotency`). Active when this or the gateway-level
@@ -724,6 +768,8 @@ export interface KeyUsage {
   upstreamTimeouts: number;
   /** Requests rejected by a route `requestSchema` before forwarding. */
   schemaViolations: number;
+  /** Requests rejected by a route parameter contract before forwarding. */
+  contractViolations: number;
   /** Retries answered by replaying a stored idempotent response. */
   idempotentReplays: number;
   /** Same idempotency key reused with a different request fingerprint. */
@@ -1173,6 +1219,12 @@ export class ApiGateway {
   >();
   /** Live upstream pool per route prefix; absent = single upstream. */
   private readonly poolsByRoute = new Map<string, UpstreamPool>();
+  /** Resolved parameter contract per route prefix; absent = no contract. */
+  private readonly contractByRoute = new Map<string, ResolvedContract>();
+  private readonly contractCounters = new Map<
+    string,
+    { checked: number; accepted: number; rejected: number; violations: number }
+  >();
   /** Live canary split per route prefix; absent = no canary variant. */
   private readonly canaryByRoute = new Map<string, CanarySplit>();
   /** Canary-variant pool per route prefix, when the canary is a pool. */
@@ -1272,6 +1324,29 @@ export class ApiGateway {
           assertValidJsonSchema(route.requestSchema, `route ${route.prefix} requestSchema`);
         } catch (err) {
           if (err instanceof SchemaConfigError) throw new GatewayConfigError(err.message);
+          throw err;
+        }
+      }
+      if (route.parameters !== undefined || route.strictQueryParameters !== undefined) {
+        try {
+          const contract = resolveContract(
+            route.parameters,
+            route.strictQueryParameters,
+            `route ${route.prefix}`,
+          );
+          if (contract !== undefined) {
+            this.contractByRoute.set(route.prefix, contract);
+            this.contractCounters.set(route.prefix, {
+              checked: 0,
+              accepted: 0,
+              rejected: 0,
+              violations: 0,
+            });
+          }
+        } catch (err) {
+          if (err instanceof ContractConfigError) {
+            throw new GatewayConfigError(err.message);
+          }
           throw err;
         }
       }
@@ -1536,6 +1611,9 @@ export class ApiGateway {
       ...(route.requestSchema !== undefined
         ? { requestSchema: structuredClone(route.requestSchema) }
         : {}),
+      ...(route.parameters !== undefined
+        ? { parameters: structuredClone(route.parameters) }
+        : {}),
       ...(route.tags !== undefined ? { tags: [...route.tags] } : {}),
       ...(route.responses !== undefined ? { responses: { ...route.responses } } : {}),
     }));
@@ -1625,6 +1703,7 @@ export class ApiGateway {
       upstreamRetries: 0,
       upstreamTimeouts: 0,
       schemaViolations: 0,
+      contractViolations: 0,
       idempotentReplays: 0,
       idempotencyConflicts: 0,
       quotaRejections: 0,
@@ -2173,6 +2252,30 @@ export class ApiGateway {
         bytesIn: counters.bytesIn,
         bytesOut: counters.bytesOut,
         skips: { ...counters.skips },
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Parameter-contract counters per route that declares one:
+   * requests checked, accepted, rejected, and individual violations.
+   */
+  contractStats(): ContractRouteStats[] {
+    const out: ContractRouteStats[] = [];
+    for (const route of this.routes) {
+      const contract = this.contractByRoute.get(route.prefix);
+      const counters = this.contractCounters.get(route.prefix);
+      if (contract === undefined || counters === undefined) continue;
+      out.push({
+        route: route.prefix,
+        parameters: contract.parameters.map((parameter) => ({
+          name: parameter.name,
+          in: parameter.in,
+          required: parameter.required,
+        })),
+        strictQueryParameters: contract.strictQueryParameters,
+        ...counters,
       });
     }
     return out;
@@ -2764,6 +2867,48 @@ export class ApiGateway {
       canary === undefined ? "stable" : canary.decide(route.prefix, key.id);
     const variantPartition = canary === undefined ? "" : `${assignedVariant}\n`;
 
+    // 5e. Parameter contract. Judged after authentication,
+    //     permission, ban, method, version, and encoding gates
+    //     (route-table facts stay behind auth) and before
+    //     idempotency replay and the response cache, so a request
+    //     outside the published contract is never answered from a
+    //     store and consumes no quota, probe, or token. Coerced
+    //     values ride to the upstream handler as `req.parameters`.
+    const contract = this.contractByRoute.get(route.prefix);
+    let coercedParameters: CoercedParameters | undefined;
+    if (contract !== undefined) {
+      const counters = this.contractCounters.get(route.prefix)!;
+      counters.checked += 1;
+      const verdict = validateContract(
+        contract,
+        rawPath.split("?").slice(1).join("?"),
+        headers,
+      );
+      if (verdict.violations.length > 0) {
+        counters.rejected += 1;
+        counters.violations += verdict.violations.length;
+        usage.contractViolations += 1;
+        this.record(key, method, path, route.prefix, 422, "contract_violation");
+        return {
+          status: 422,
+          headers: {
+            "content-type": "application/json",
+            ...versionHeaders,
+            "x-gateway-route": route.prefix,
+          },
+          body: JSON.stringify({
+            error: {
+              code: "CONTRACT_VIOLATION",
+              message: "request parameters failed contract validation",
+              violations: verdict.violations,
+            },
+          }),
+        };
+      }
+      counters.accepted += 1;
+      coercedParameters = verdict.values;
+    }
+
     // 6. Idempotency-Key dedupe (routes that opt in). Resolved before
     //    the schema contract, burst heuristic, breaker, and bucket: a
     //    replay is answered from the store without consuming any of
@@ -3179,6 +3324,9 @@ export class ApiGateway {
             }
           : {}),
         body,
+        ...(coercedParameters !== undefined
+          ? { parameters: coercedParameters }
+          : {}),
         keyId: key.id,
         ...(key.keyRecord !== undefined ? { credentialId: key.keyRecord.id } : {}),
         tenantId: key.tenantId,
@@ -3595,6 +3743,7 @@ export class ApiGateway {
         upstreamRetries: 0,
         upstreamTimeouts: 0,
         schemaViolations: 0,
+        contractViolations: 0,
         idempotentReplays: 0,
         idempotencyConflicts: 0,
         quotaRejections: 0,
@@ -3750,6 +3899,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "cors" && method === "GET") {
       return jsonResponse(200, { cors: this.corsStats() });
+    }
+    if (segments.length === 2 && segments[1] === "contracts" && method === "GET") {
+      return jsonResponse(200, { contracts: this.contractStats() });
     }
     if (segments.length === 2 && segments[1] === "versions" && method === "GET") {
       return jsonResponse(200, { versions: this.versionStates() });

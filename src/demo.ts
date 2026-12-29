@@ -75,6 +75,31 @@ async function main(): Promise<void> {
         canary: { upstream: "checkout-v2", percent: 0 },
       },
       {
+        prefix: "/search",
+        upstream: "echo",
+        methods: ["GET"],
+        strictQueryParameters: true,
+        parameters: [
+          {
+            name: "limit",
+            in: "query",
+            description: "Page size.",
+            schema: { type: "integer", minimum: 1, maximum: 100, default: 20 },
+          },
+          {
+            name: "sort",
+            in: "query",
+            schema: { type: "string", enum: ["newest", "oldest"] },
+          },
+          {
+            name: "x-tenant-region",
+            in: "header",
+            required: true,
+            schema: { type: "string", enum: ["eu", "us"] },
+          },
+        ],
+      },
+      {
         prefix: "/flaky",
         upstream: "flaky",
         resilience: { failureRateThreshold: 0.5, minSamples: 4, cooldownMs: 30_000 },
@@ -563,6 +588,28 @@ async function main(): Promise<void> {
   });
   console.log(`key-b-new GET /billing/invoices -> ${successor.status}`);
   console.log(`key hygiene totals: ${JSON.stringify(gateway.keyHygiene().totals)}`);
+
+  console.log("== parameter contract: /search query + header contract ==");
+  const keyE = gateway.addKey({
+    apiKey: "demo-key-e-0001",
+    allowedPrefixes: ["*"],
+    label: "key-e",
+  });
+  for (const [label, path, extra] of [
+    ["valid    ", "/search?limit=5&sort=newest", { "x-tenant-region": "eu" }],
+    ["defaulted", "/search", { "x-tenant-region": "us" }],
+    ["bad limit", "/search?limit=0", { "x-tenant-region": "eu" }],
+    ["no region", "/search?limit=5", {}],
+    ["undeclared", "/search?utm_source=ad", { "x-tenant-region": "eu" }],
+  ] as const) {
+    const res = await gateway.handle({
+      method: "GET",
+      path,
+      headers: { "x-api-key": keyE.apiKey, ...extra },
+    });
+    console.log(`${label} GET ${path} -> ${res.status} ${res.status === 422 ? res.body : ""}`);
+  }
+  console.log(`contract stats: ${JSON.stringify(gateway.contractStats())}`);
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({

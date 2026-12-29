@@ -16,11 +16,16 @@
  * `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf`,
  * `minLength`, `maxLength`, `pattern`, `minItems`, `maxItems`,
  * `minProperties`, `maxProperties`, plus the annotations `title`,
- * `description`, `format`, and `examples`. `format` is annotation-only
+ * `description`, `format`, `examples`, and `default`. `format` is annotation-only
  * (as in JSON Schema's default vocabulary): it is published in the
  * spec for SDK generators but never enforced.
  */
 
+import {
+  ContractConfigError,
+  resolveContract,
+  type RouteParameter,
+} from "./contract.js";
 import {
   DeprecationConfigError,
   resolveRouteVersion,
@@ -60,6 +65,12 @@ export interface JsonSchema {
   description?: string;
   /** Annotation only: published in the spec, never enforced. */
   format?: string;
+  /**
+   * Default value. For contract parameters the gateway fills it when
+   * an optional parameter is absent (validated at construction); on a
+   * request-body schema it is annotation only, like `format`.
+   */
+  default?: unknown;
   examples?: unknown[];
 }
 
@@ -111,6 +122,7 @@ const SCHEMA_KEYS: ReadonlySet<string> = new Set([
   "description",
   "format",
   "examples",
+  "default",
 ]);
 
 const MAX_SCHEMA_DEPTH = 32;
@@ -507,6 +519,14 @@ export interface OpenApiRoute {
   upstream?: string;
   methods?: string[];
   requestSchema?: JsonSchema;
+  /**
+   * Query/header parameter contract the gateway enforces before
+   * forwarding; emitted as the operation's `parameters`. See
+   * `contract.ts`.
+   */
+  parameters?: RouteParameter[];
+  /** Reject undeclared query parameters instead of ignoring them. */
+  strictQueryParameters?: boolean;
   summary?: string;
   description?: string;
   tags?: string[];
@@ -622,6 +642,17 @@ export function generateOpenApi(
     if (route.requestSchema !== undefined) {
       assertValidJsonSchema(route.requestSchema, `route ${route.prefix} requestSchema`);
     }
+    let contract;
+    try {
+      contract = resolveContract(
+        route.parameters,
+        route.strictQueryParameters,
+        `route ${route.prefix}`,
+      );
+    } catch (err) {
+      if (err instanceof ContractConfigError) throw new SchemaConfigError(err.message);
+      throw err;
+    }
     let routeVersion: ResolvedRouteVersion | undefined;
     if (route.version !== undefined) {
       try {
@@ -682,19 +713,34 @@ export function generateOpenApi(
               .join(", ")}.`,
           );
         }
-        if (route.requestSchema !== undefined && route.idempotency !== undefined) {
-          responses["422"] = errorResponse(
-            "Request body failed schema validation (SCHEMA_VIOLATION), or the Idempotency-Key was already used with a different request (IDEMPOTENCY_KEY_REUSED); the upstream is never called.",
-            "#/components/schemas/GatewaySchemaError",
+        const unprocessable: string[] = [];
+        if (contract !== undefined) {
+          unprocessable.push(
+            "query/header parameters failed contract validation (CONTRACT_VIOLATION)",
           );
-        } else if (route.requestSchema !== undefined) {
-          responses["422"] = errorResponse(
-            "Request body failed schema validation (SCHEMA_VIOLATION); the upstream is never called.",
-            "#/components/schemas/GatewaySchemaError",
+        }
+        if (route.requestSchema !== undefined) {
+          unprocessable.push("request body failed schema validation (SCHEMA_VIOLATION)");
+        }
+        if (route.idempotency !== undefined) {
+          unprocessable.push(
+            "the Idempotency-Key was already used with a different request (IDEMPOTENCY_KEY_REUSED)",
           );
-        } else if (route.idempotency !== undefined) {
+        }
+        if (unprocessable.length > 0) {
+          const sentence =
+            unprocessable.length === 1
+              ? unprocessable[0]![0]!.toUpperCase() + unprocessable[0]!.slice(1)
+              : unprocessable
+                  .map((part, i) =>
+                    i === 0 ? part[0]!.toUpperCase() + part.slice(1) : part,
+                  )
+                  .join(", or ");
           responses["422"] = errorResponse(
-            "The Idempotency-Key was already used with a different request (IDEMPOTENCY_KEY_REUSED); the upstream is never called.",
+            `${sentence}; the upstream is never called.`,
+            contract !== undefined || route.requestSchema !== undefined
+              ? "#/components/schemas/GatewaySchemaError"
+              : undefined,
           );
         }
         if (route.idempotency !== undefined) {
@@ -791,6 +837,23 @@ export function generateOpenApi(
             schema: { type: "string" },
           });
         }
+        for (const parameter of contract?.parameters ?? []) {
+          parameters.push({
+            name: parameter.name,
+            in: parameter.in,
+            required: parameter.required,
+            ...(parameter.description !== undefined
+              ? { description: parameter.description }
+              : {}),
+            ...(parameter.deprecated ? { deprecated: true } : {}),
+            ...(parameter.schema.type === "array"
+              ? parameter.in === "query"
+                ? { style: "form", explode: true }
+                : { style: "simple", explode: false }
+              : {}),
+            schema: cloneSchema(parameter.schema),
+          });
+        }
         if (route.idempotency !== undefined) {
           parameters.push({
             name: "Idempotency-Key",
@@ -868,6 +931,14 @@ export function generateOpenApi(
             path: { type: "string", examples: ["$.amount"] },
             keyword: { type: "string", examples: ["minimum"] },
             message: { type: "string" },
+            parameter: {
+              type: "object",
+              required: ["name", "in"],
+              properties: {
+                name: { type: "string" },
+                in: { type: "string", enum: ["query", "header"] },
+              },
+            },
           },
         },
         GatewaySchemaError: {
@@ -878,7 +949,7 @@ export function generateOpenApi(
               type: "object",
               required: ["code", "message", "violations"],
               properties: {
-                code: { type: "string", enum: ["SCHEMA_VIOLATION"] },
+                code: { type: "string", enum: ["SCHEMA_VIOLATION", "CONTRACT_VIOLATION"] },
                 message: { type: "string" },
                 violations: {
                   type: "array",
