@@ -521,6 +521,13 @@ export interface OpenApiRoute {
    */
   pool?: { members: { upstream: string }[] };
   /**
+   * Presence of a canary pool enables the canary-exhaustion 503 in
+   * the spec: every canary member ejected answers
+   * `CANARY_POOL_EXHAUSTED` for canary-assigned callers (unless the
+   * route falls back to stable).
+   */
+  canary?: { pool?: unknown; fallbackToStable?: boolean };
+  /**
    * Presence declares the `Idempotency-Key` header parameter plus the
    * 409/422 dedupe responses in the spec.
    */
@@ -708,7 +715,11 @@ export function generateOpenApi(
           "Rate limit exceeded (RATE_LIMITED), or tenant quota exceeded (QUOTA_EXCEEDED) when tenant quotas are configured.",
         );
         responses["502"] = errorResponse("Upstream request failed (UPSTREAM_ERROR).");
-        if (route.resilience !== undefined || route.pool !== undefined) {
+        if (
+          route.resilience !== undefined ||
+          route.pool !== undefined ||
+          (route.canary?.pool !== undefined && route.canary.fallbackToStable !== true)
+        ) {
           const causes: string[] = [];
           if (route.resilience !== undefined) {
             causes.push("circuit breaker open for this route (CIRCUIT_OPEN)");
@@ -716,6 +727,14 @@ export function generateOpenApi(
           if (route.pool !== undefined) {
             causes.push(
               "every upstream pool member ejected (UPSTREAM_POOL_EXHAUSTED)",
+            );
+          }
+          if (
+            route.canary?.pool !== undefined &&
+            route.canary.fallbackToStable !== true
+          ) {
+            causes.push(
+              "every canary pool member ejected for canary-assigned callers (CANARY_POOL_EXHAUSTED)",
             );
           }
           responses["503"] = errorResponse(

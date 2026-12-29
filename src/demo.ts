@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { gunzipSync } from "node:zlib";
-import { ApiGateway, type GatewayResponse } from "./gateway.js";
+import { ApiGateway, cohortBucket, type GatewayResponse } from "./gateway.js";
 
 /**
  * Scripted in-process demo (`npm run demo`): drives the gateway with a fake
@@ -67,6 +67,14 @@ async function main(): Promise<void> {
         },
       },
       {
+        prefix: "/checkout",
+        upstream: "checkout-v1",
+        methods: ["GET"],
+        // Canary variant starts at 0%: the walkthrough ramps it to
+        // 100% through the admin surface, moving every principal.
+        canary: { upstream: "checkout-v2", percent: 0 },
+      },
+      {
         prefix: "/flaky",
         upstream: "flaky",
         resilience: { failureRateThreshold: 0.5, minSamples: 4, cooldownMs: 30_000 },
@@ -119,6 +127,14 @@ async function main(): Promise<void> {
       "pool-b": (req) => ({
         status: 200,
         body: JSON.stringify({ member: req.upstreamName }),
+      }),
+      "checkout-v1": () => ({
+        status: 200,
+        body: JSON.stringify({ version: "v1" }),
+      }),
+      "checkout-v2": () => ({
+        status: 200,
+        body: JSON.stringify({ version: "v2" }),
       }),
       reports: () => ({
         status: 200,
@@ -473,6 +489,47 @@ async function main(): Promise<void> {
     console.log(`key-b     GET /pool/data -> ${res.status} member=${res.headers["x-upstream-member"]}`);
   }
   console.log(`pool states: ${JSON.stringify(gateway.poolStates())}`);
+
+  nowMs += 11_000; // let the burst window lapse before the canary walkthrough
+  console.log("== canary split: /checkout v1 stable, v2 canary at 0% ==");
+  const keyD = gateway.addKey({
+    apiKey: "demo-key-d-secret",
+    allowedPrefixes: ["*"],
+    label: "key-d",
+  });
+  console.log(
+    `key-b cohort bucket on /checkout: ${cohortBucket("/checkout", "/checkout", keyB.principalId)} of 10000 (deterministic per principal)`,
+  );
+  for (const [label, secret] of [
+    ["key-b", keyB.apiKey],
+    ["key-d", keyD.apiKey],
+  ] as const) {
+    const res = await gateway.handle({
+      method: "GET",
+      path: "/checkout/cart",
+      headers: { "x-api-key": secret },
+    });
+    console.log(`${label}     GET /checkout/cart -> ${res.status} variant=${res.headers["x-variant"]} ${res.body}`);
+  }
+  const ramp = await gateway.handle({
+    method: "POST",
+    path: "/admin/canary",
+    headers: { "x-admin-key": "demo-admin-key" },
+    body: JSON.stringify({ route: "/checkout", percent: 100 }),
+  });
+  console.log(`admin ramp /checkout -> ${ramp.status} ${ramp.body}`);
+  for (const [label, secret] of [
+    ["key-b", keyB.apiKey],
+    ["key-d", keyD.apiKey],
+  ] as const) {
+    const res = await gateway.handle({
+      method: "GET",
+      path: "/checkout/cart",
+      headers: { "x-api-key": secret },
+    });
+    console.log(`${label}     GET /checkout/cart -> ${res.status} variant=${res.headers["x-variant"]} ${res.body}`);
+  }
+  console.log(`canary states: ${JSON.stringify(gateway.canaryStates())}`);
 
   nowMs += 11_000; // let the burst window lapse before the rotation walkthrough
   console.log("== API key rotation: key-b rotates with a 60s dual-key grace window ==");

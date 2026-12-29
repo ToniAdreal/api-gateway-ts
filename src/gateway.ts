@@ -108,7 +108,29 @@ import {
   type PoolConfig,
   type PoolSnapshot,
 } from "./pool.js";
+import {
+  CanaryConfigError,
+  CanarySplit,
+  resolveCanaryConfig,
+  type CanaryConfig,
+  type CanarySnapshot,
+  type CanaryVariant,
+} from "./canary.js";
 
+export {
+  CanaryConfigError,
+  CanarySplit,
+  cohortBucket,
+  resolveCanaryConfig,
+  variantForBucket,
+  BUCKETS_PER_PERCENT,
+  COHORT_BUCKETS,
+  type CanaryConfig,
+  type CanarySnapshot,
+  type CanaryVariant,
+  type ResolvedCanaryConfig,
+  type VariantStats,
+} from "./canary.js";
 export {
   formatTraceparent,
   newSpanId,
@@ -353,6 +375,17 @@ export {
  *    retries move to a different member, the circuit breaker stays
  *    per route, and a fully ejected pool answers a named
  *    `503 UPSTREAM_POOL_EXHAUSTED`. See `pool.ts`.
+ * 15. Canary traffic splitting (opt-in per route) — a route may
+ *    declare a canary variant (single upstream or its own pool)
+ *    receiving a deterministic principal cohort: assignment is a
+ *    pure hash of (salt, route, principal), so the same caller
+ *    always lands on the same variant and raising the percent is
+ *    monotone. The percent ramps at runtime through the admin
+ *    surface (fail-closed), metering counts requests/errors per
+ *    variant, and a fully ejected canary pool answers a named
+ *    `503 CANARY_POOL_EXHAUSTED` instead of silently falling back
+ *    to stable unless the route explicitly opts into fallback.
+ *    See `canary.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -546,6 +579,16 @@ export interface RouteConfig {
    * `503 UPSTREAM_POOL_EXHAUSTED`. See `pool.ts`.
    */
   pool?: PoolConfig;
+  /**
+   * Optional canary variant for this route: a challenger upstream
+   * (or pool) receiving a deterministic principal cohort at
+   * `percent`, while the route's own `upstream`/`pool` serves the
+   * stable remainder. Assignment hashes (salt, route, principal),
+   * so it is stable per caller and monotone under ramp-up; the
+   * percent is runtime-adjustable via `setCanaryPercent` /
+   * `POST /admin/canary`. See `canary.ts`.
+   */
+  canary?: CanaryConfig;
   /** OpenAPI operation summary. Defaults to a generated per-method line. */
   summary?: string;
   /** OpenAPI operation description. */
@@ -701,6 +744,10 @@ export interface KeyUsage {
   cacheNotModified: number;
   /** Requests rejected because every pool member was ejected. */
   poolExhaustedRejections: number;
+  /** Proxied requests served by a route's canary variant. */
+  canaryRequests: number;
+  /** Canary-assigned requests rerouted to stable under a fallback policy. */
+  canaryFallbacks: number;
   /** Requests presenting this principal's revoked credential. */
   revokedKeyRejections: number;
   /** Requests presenting a credential past its rotation grace window. */
@@ -719,6 +766,17 @@ export interface RoutePoolSnapshot extends PoolSnapshot {
   upstream: string;
 }
 
+/** Canary split state for one canary route, as exposed to operators. */
+export interface RouteCanarySnapshot extends CanarySnapshot {
+  route: string;
+  /** Stable variant identity: the route's named upstream. */
+  stableUpstream: string;
+  /** Canary upstream name, or null when the canary variant is a pool. */
+  canaryUpstream: string | null;
+  /** Canary pool health; present only when the canary is a pool. */
+  canaryPool?: PoolSnapshot;
+}
+
 export interface UsageLogEntry {
   ts: number;
   /** Principal id (API key id or `jwt:<sub>`); null when unattributed. */
@@ -731,6 +789,8 @@ export interface UsageLogEntry {
   route: string | null;
   status: number;
   outcome: string;
+  /** Serving canary variant; present only on canary-route decisions. */
+  variant?: CanaryVariant;
   /** W3C trace id of the request; absent when tracing is disabled. */
   traceId?: string;
 }
@@ -1113,6 +1173,10 @@ export class ApiGateway {
   >();
   /** Live upstream pool per route prefix; absent = single upstream. */
   private readonly poolsByRoute = new Map<string, UpstreamPool>();
+  /** Live canary split per route prefix; absent = no canary variant. */
+  private readonly canaryByRoute = new Map<string, CanarySplit>();
+  /** Canary-variant pool per route prefix, when the canary is a pool. */
+  private readonly canaryPoolsByRoute = new Map<string, UpstreamPool>();
   private readonly tracing: ResolvedTracingPolicy;
   private readonly tracingCounters = {
     propagated: 0,
@@ -1330,6 +1394,47 @@ export class ApiGateway {
           throw err;
         }
       }
+      if (route.canary !== undefined) {
+        try {
+          const resolved = resolveCanaryConfig(
+            route.canary,
+            `route ${route.prefix}`,
+            route.prefix,
+          );
+          if (resolved.upstream !== null) {
+            if (typeof options.upstreams[resolved.upstream] !== "function") {
+              throw new GatewayConfigError(
+                `route ${route.prefix} canary references unknown upstream: ${resolved.upstream}`,
+              );
+            }
+            if (resolved.upstream === route.upstream && route.pool === undefined) {
+              throw new GatewayConfigError(
+                `route ${route.prefix} canary upstream "${resolved.upstream}" is the stable upstream; the split would be meaningless`,
+              );
+            }
+          }
+          if (resolved.pool !== null) {
+            const pool = resolvePoolConfig(
+              resolved.pool,
+              `route ${route.prefix} canary`,
+            );
+            for (const member of pool.members) {
+              if (typeof options.upstreams[member.upstream] !== "function") {
+                throw new GatewayConfigError(
+                  `route ${route.prefix} canary pool references unknown upstream: ${member.upstream}`,
+                );
+              }
+            }
+            this.canaryPoolsByRoute.set(route.prefix, new UpstreamPool(pool));
+          }
+          this.canaryByRoute.set(route.prefix, new CanarySplit(resolved));
+        } catch (err) {
+          if (err instanceof CanaryConfigError || err instanceof PoolConfigError) {
+            throw new GatewayConfigError(err.message);
+          }
+          throw err;
+        }
+      }
     }
     // JWT track wiring fails closed both ways: a JWT route without a
     // verifier could never authenticate anyone, and a verifier with no
@@ -1410,6 +1515,21 @@ export class ApiGateway {
             pool: {
               ...route.pool,
               members: route.pool.members.map((m) => ({ ...m })),
+            },
+          }
+        : {}),
+      ...(route.canary !== undefined
+        ? {
+            canary: {
+              ...route.canary,
+              ...(route.canary.pool !== undefined
+                ? {
+                    pool: {
+                      ...route.canary.pool,
+                      members: route.canary.pool.members.map((m) => ({ ...m })),
+                    },
+                  }
+                : {}),
             },
           }
         : {}),
@@ -1515,6 +1635,8 @@ export class ApiGateway {
       cacheMisses: 0,
       cacheNotModified: 0,
       poolExhaustedRejections: 0,
+      canaryRequests: 0,
+      canaryFallbacks: 0,
       revokedKeyRejections: 0,
       rotatedOutKeyRejections: 0,
     });
@@ -1815,6 +1937,61 @@ export class ApiGateway {
     const pool = this.poolsByRoute.get(routePrefix);
     if (pool === undefined) return false;
     pool.reset();
+    return true;
+  }
+
+  // ---------------------------------------------------------------- canary
+
+  /** Canary split state for every canary route, in route order. */
+  canaryStates(): RouteCanarySnapshot[] {
+    const nowMs = this.now();
+    const out: RouteCanarySnapshot[] = [];
+    for (const route of this.routes) {
+      const canary = this.canaryByRoute.get(route.prefix);
+      if (canary === undefined) continue;
+      const canaryPool = this.canaryPoolsByRoute.get(route.prefix);
+      out.push({
+        route: route.prefix,
+        stableUpstream: route.upstream,
+        canaryUpstream: canary.canaryUpstream,
+        ...canary.snapshot(),
+        ...(canaryPool === undefined
+          ? {}
+          : { canaryPool: canaryPool.snapshot(nowMs) }),
+      });
+    }
+    return out;
+  }
+
+  /**
+   * Move one route's canary ramp at runtime. Returns the previous
+   * percent, or undefined when the route has no canary. Fail-closed:
+   * an out-of-range or non-finite percent throws `GatewayConfigError`
+   * and the running percent is untouched. Raising the percent only
+   * ever adds principals to the canary cohort (monotone); lowering
+   * it removes the highest-bucket principals first.
+   */
+  setCanaryPercent(routePrefix: string, percent: number): number | undefined {
+    const canary = this.canaryByRoute.get(routePrefix);
+    if (canary === undefined) return undefined;
+    try {
+      return canary.setPercent(percent);
+    } catch (err) {
+      if (err instanceof CanaryConfigError) {
+        throw new GatewayConfigError(err.message);
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Zero one route's canary metering counters (the running percent
+   * is kept). Returns false when the route has no canary.
+   */
+  resetCanary(routePrefix: string): boolean {
+    const canary = this.canaryByRoute.get(routePrefix);
+    if (canary === undefined) return false;
+    canary.reset();
     return true;
   }
 
@@ -2577,6 +2754,16 @@ export class ApiGateway {
       );
     }
 
+    // 5d. Canary cohort assignment. Decided once, right after the
+    //     principal is known and before idempotency/cache, so both
+    //     stores partition by variant: a stored canary answer is
+    //     never replayed to a stable principal (or vice versa) even
+    //     after a ramp move. Pure hashing — no state is consulted.
+    const canary = this.canaryByRoute.get(route.prefix);
+    const assignedVariant: CanaryVariant =
+      canary === undefined ? "stable" : canary.decide(route.prefix, key.id);
+    const variantPartition = canary === undefined ? "" : `${assignedVariant}\n`;
+
     // 6. Idempotency-Key dedupe (routes that opt in). Resolved before
     //    the schema contract, burst heuristic, breaker, and bucket: a
     //    replay is answered from the store without consuming any of
@@ -2606,7 +2793,7 @@ export class ApiGateway {
         );
       }
       const fingerprint = requestFingerprint(method, path, body);
-      const scopeKey = `${key.id}\n${route.prefix}\n${presentedIdemKey}`;
+      const scopeKey = `${key.id}\n${route.prefix}\n${variantPartition}${presentedIdemKey}`;
       const lookup = idemStore.begin(
         scopeKey,
         fingerprint,
@@ -2621,6 +2808,7 @@ export class ApiGateway {
           headers: {
             ...lookup.response.headers,
             ...versionHeaders,
+            ...(canary === undefined ? {} : { "x-variant": assignedVariant }),
             "idempotent-replay": "true",
             "x-gateway-route": route.prefix,
           },
@@ -2662,7 +2850,7 @@ export class ApiGateway {
     const cacheable = cachePolicy !== undefined && method === "GET";
     let cacheKey: string | undefined;
     if (cacheable && cacheStore !== undefined && cacheCounters !== undefined) {
-      cacheKey = cacheKeyFor(cachePolicy, method, rawPath, headers);
+      cacheKey = variantPartition + cacheKeyFor(cachePolicy, method, rawPath, headers);
       const hit = cacheStore.get(cacheKey, this.now());
       if (hit !== undefined) {
         cacheCounters.hits += 1;
@@ -2672,6 +2860,7 @@ export class ApiGateway {
           ...hit.headers,
           ...versionHeaders,
           etag: hit.etag,
+          ...(canary === undefined ? {} : { "x-variant": assignedVariant }),
           "x-cache": "HIT",
           age: String(ageSeconds),
           "x-gateway-route": route.prefix,
@@ -2809,15 +2998,40 @@ export class ApiGateway {
       probe = acquired.probe;
     }
 
-    // 10b. Upstream pool exhaustion. Judged after the breaker (an
-    //     open breaker keeps its own named 503) and before the
-    //     token bucket, so a fully ejected pool fast-fails without
-    //     consuming a bucket token or quota. Cache hits and
-    //     idempotent replays above are still served: they never
-    //     needed a member. A member ejecting between this check
-    //     and selection (concurrent failures) lands on the same
-    //     named 503 at proxy time.
-    const pool = this.poolsByRoute.get(route.prefix);
+    // 10b. Upstream pool exhaustion, judged for the serving
+    //     variant's pool. After the breaker (an open breaker keeps
+    //     its own named 503) and before the token bucket, so a
+    //     fully ejected pool fast-fails without consuming a bucket
+    //     token or quota. Cache hits and idempotent replays above
+    //     are still served: they never needed a member. A member
+    //     ejecting between this check and selection (concurrent
+    //     failures) lands on the same named 503 at proxy time.
+    //     Canary composition: a fully ejected canary pool answers
+    //     `503 CANARY_POOL_EXHAUSTED` — assigned canary traffic is
+    //     never silently served by stable — unless the route
+    //     declared `fallbackToStable`, in which case the request
+    //     reroutes here (counted, marked on the response) and the
+    //     stable side is then judged on its own exhaustion.
+    let servingVariant: CanaryVariant = assignedVariant;
+    let fellBackToStable = false;
+    const stablePool = this.poolsByRoute.get(route.prefix);
+    let pool =
+      servingVariant === "canary"
+        ? this.canaryPoolsByRoute.get(route.prefix)
+        : stablePool;
+    if (
+      servingVariant === "canary" &&
+      canary !== undefined &&
+      canary.fallbackToStable &&
+      pool !== undefined &&
+      pool.snapshot(this.now()).eligibleMembers === 0
+    ) {
+      servingVariant = "stable";
+      fellBackToStable = true;
+      pool = stablePool;
+      canary.recordFallback();
+      if (usage !== undefined) usage.canaryFallbacks += 1;
+    }
     const poolExhaustedResponse = (
       baseHeaders: Record<string, string>,
     ): GatewayResponse => {
@@ -2825,23 +3039,41 @@ export class ApiGateway {
       const soonestMs = Math.min(
         ...snap.members.map((m) => m.ejectionRemainingMs),
       );
+      const canaryExhausted = servingVariant === "canary";
       return errorResponse(
         503,
-        "UPSTREAM_POOL_EXHAUSTED",
-        `every upstream pool member for ${route.prefix} is ejected; upstream temporarily unavailable`,
+        canaryExhausted ? "CANARY_POOL_EXHAUSTED" : "UPSTREAM_POOL_EXHAUSTED",
+        canaryExhausted
+          ? `every canary pool member for ${route.prefix} is ejected; canary variant temporarily unavailable`
+          : `every upstream pool member for ${route.prefix} is ejected; upstream temporarily unavailable`,
         {
           ...baseHeaders,
           "retry-after": String(Math.max(1, Math.ceil(soonestMs / 1000))),
           "x-pool-state": "exhausted",
+          ...(canary === undefined ? {} : { "x-variant": servingVariant }),
           "x-gateway-route": route.prefix,
         },
+      );
+    };
+    const recordPoolExhausted = (): void => {
+      if (usage !== undefined) usage.poolExhaustedRejections += 1;
+      if (servingVariant === "canary") canary?.recordExhaustedRejection();
+      this.record(
+        key,
+        method,
+        path,
+        route.prefix,
+        503,
+        servingVariant === "canary"
+          ? "canary_pool_exhausted"
+          : "upstream_pool_exhausted",
+        canary === undefined ? undefined : servingVariant,
       );
     };
     if (pool !== undefined && pool.snapshot(this.now()).eligibleMembers === 0) {
       releaseIdem();
       if (probe) breaker?.releaseProbe();
-      if (usage !== undefined) usage.poolExhaustedRejections += 1;
-      this.record(key, method, path, route.prefix, 503, "upstream_pool_exhausted");
+      recordPoolExhausted();
       return poolExhaustedResponse({
         ...versionHeaders,
         ...quotaHeaders(quotaCheck.snapshot),
@@ -2889,13 +3121,17 @@ export class ApiGateway {
       route.prefix === "/" ? path : path.slice(route.prefix.length) || "/";
     const maxRetries = resilience?.maxRetries ?? 0;
     const mayRetry = resilience !== undefined && isIdempotentMethod(method);
+    const variantUpstream =
+      servingVariant === "canary" && canary?.canaryUpstream != null
+        ? canary.canaryUpstream
+        : route.upstream;
     const triedMembers = new Set<string>();
     let lastMember: string | undefined;
     let attempts = 0;
     let outcome: AttemptOutcome = { kind: "error" };
     for (;;) {
       const memberName =
-        pool === undefined ? route.upstream : pool.select(this.now(), triedMembers);
+        pool === undefined ? variantUpstream : pool.select(this.now(), triedMembers);
       if (memberName === undefined) {
         if (attempts === 0) {
           // Last member ejected between the step-10b check and
@@ -2903,8 +3139,7 @@ export class ApiGateway {
           // already committed at admission.
           releaseIdem();
           if (probe) breaker?.releaseProbe();
-          if (usage !== undefined) usage.poolExhaustedRejections += 1;
-          this.record(key, method, path, route.prefix, 503, "upstream_pool_exhausted");
+          recordPoolExhausted();
           return poolExhaustedResponse(rateHeaders);
         }
         break;
@@ -2969,6 +3204,24 @@ export class ApiGateway {
       pool === undefined || lastMember === undefined
         ? {}
         : { "x-upstream-member": lastMember };
+    const variantHeaders: Record<string, string> =
+      canary === undefined
+        ? {}
+        : {
+            "x-variant": servingVariant,
+            ...(fellBackToStable ? { "x-canary-fallback": "true" } : {}),
+          };
+    // Per-variant metering judges the final outcome once, like the
+    // breaker: retries against pool members do not multiply samples.
+    if (canary !== undefined) {
+      canary.recordOutcome(
+        servingVariant,
+        outcome.kind !== "response" || outcome.response.status >= 500,
+      );
+      if (usage !== undefined && servingVariant === "canary") {
+        usage.canaryRequests += 1;
+      }
+    }
 
     // Computed after the outcome is recorded, so the header reflects the
     // state this very response may have just changed (e.g. tripped open).
@@ -2989,11 +3242,15 @@ export class ApiGateway {
       }
       breaker?.recordOutcome(this.now(), true, probe);
       this.recordOutcome(key.id, true);
-      this.record(key, method, path, route.prefix, 504, "upstream_timeout");
+      this.record(
+        key, method, path, route.prefix, 504, "upstream_timeout",
+        canary === undefined ? undefined : servingVariant,
+      );
       return errorResponse(504, "UPSTREAM_TIMEOUT", "upstream request timed out", {
         ...rateHeaders,
         ...circuitHeadersNow(),
         ...poolHeaders,
+        ...variantHeaders,
       });
     }
     if (outcome.kind === "error") {
@@ -3004,11 +3261,15 @@ export class ApiGateway {
       }
       breaker?.recordOutcome(this.now(), true, probe);
       this.recordOutcome(key.id, true);
-      this.record(key, method, path, route.prefix, 502, "upstream_error");
+      this.record(
+        key, method, path, route.prefix, 502, "upstream_error",
+        canary === undefined ? undefined : servingVariant,
+      );
       return errorResponse(502, "UPSTREAM_ERROR", "upstream request failed", {
         ...rateHeaders,
         ...circuitHeadersNow(),
         ...poolHeaders,
+        ...variantHeaders,
       });
     }
 
@@ -3021,7 +3282,10 @@ export class ApiGateway {
     }
     breaker?.recordOutcome(this.now(), isError, probe);
     this.recordOutcome(key.id, isError);
-    this.record(key, method, path, route.prefix, status, "proxied");
+    this.record(
+      key, method, path, route.prefix, status, "proxied",
+      canary === undefined ? undefined : servingVariant,
+    );
     // Idempotency settlement: an upstream answer below 500 is the
     // operation's result and is stored for replay; a 5xx is a failed
     // attempt, so the key is released and a retry may re-execute.
@@ -3113,6 +3377,7 @@ export class ApiGateway {
             ...idemHeaders,
             ...cacheHeaders,
             ...poolHeaders,
+            ...variantHeaders,
           },
           body: "",
         };
@@ -3127,6 +3392,7 @@ export class ApiGateway {
         ...idemHeaders,
         ...cacheHeaders,
         ...poolHeaders,
+        ...variantHeaders,
       },
       body: responseBody,
     };
@@ -3339,6 +3605,8 @@ export class ApiGateway {
         cacheMisses: 0,
         cacheNotModified: 0,
         poolExhaustedRejections: 0,
+        canaryRequests: 0,
+        canaryFallbacks: 0,
         revokedKeyRejections: 0,
         rotatedOutKeyRejections: 0,
       };
@@ -3358,6 +3626,7 @@ export class ApiGateway {
     route: string | null,
     status: number,
     outcome: string,
+    variant?: CanaryVariant,
   ): void {
     const entry: UsageLogEntry = {
       ts: this.now(),
@@ -3369,6 +3638,7 @@ export class ApiGateway {
       route,
       status,
       outcome,
+      ...(variant !== undefined ? { variant } : {}),
       ...(this.traceStore.getStore() !== undefined
         ? { traceId: this.traceStore.getStore()!.traceId }
         : {}),
@@ -3460,6 +3730,12 @@ export class ApiGateway {
     if (segments.length === 2 && segments[1] === "pools" && method === "GET") {
       return jsonResponse(200, { pools: this.poolStates() });
     }
+    if (segments.length === 2 && segments[1] === "canary" && method === "GET") {
+      return jsonResponse(200, { canary: this.canaryStates() });
+    }
+    if (segments.length === 2 && segments[1] === "canary" && method === "POST") {
+      return this.adminSetCanaryPercent(body);
+    }
     if (segments.length === 2 && segments[1] === "idempotency" && method === "GET") {
       return jsonResponse(200, { idempotency: this.idempotencyStats() });
     }
@@ -3489,6 +3765,50 @@ export class ApiGateway {
       return jsonResponse(200, { keyId: id, unbanned: true });
     }
     return errorResponse(404, "NOT_FOUND", `no admin endpoint matches ${method} ${path}`);
+  }
+
+  private adminSetCanaryPercent(body: string): GatewayResponse {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return errorResponse(400, "INVALID_JSON", "request body is not valid JSON");
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return errorResponse(400, "VALIDATION", "request body must be a JSON object");
+    }
+    const obj = parsed as Record<string, unknown>;
+    for (const field of Object.keys(obj)) {
+      if (field !== "route" && field !== "percent") {
+        return errorResponse(400, "VALIDATION", `unknown field: ${field}`);
+      }
+    }
+    if (typeof obj["route"] !== "string" || obj["route"].length === 0) {
+      return errorResponse(400, "VALIDATION", "route must be a non-empty string");
+    }
+    if (typeof obj["percent"] !== "number") {
+      return errorResponse(400, "VALIDATION", "percent must be a number");
+    }
+    try {
+      const previousPercent = this.setCanaryPercent(obj["route"], obj["percent"]);
+      if (previousPercent === undefined) {
+        return errorResponse(
+          404,
+          "NOT_FOUND",
+          `no canary declared for route: ${obj["route"]}`,
+        );
+      }
+      return jsonResponse(200, {
+        route: obj["route"],
+        percent: obj["percent"],
+        previousPercent,
+      });
+    } catch (err) {
+      if (err instanceof GatewayConfigError) {
+        return errorResponse(400, "VALIDATION", err.message);
+      }
+      throw err;
+    }
   }
 
   private adminRotateKey(id: string, body: string): GatewayResponse {
