@@ -14,6 +14,11 @@ export function createGatewayServer(gateway: ApiGateway): Server {
             path: req.url ?? "/",
             headers: req.headers,
             body: Buffer.concat(chunks).toString("utf8"),
+            // Transport peer for CIDR policy judging; forwarded
+            // headers are believed only via trustedProxies config.
+            ...(req.socket.remoteAddress !== undefined
+              ? { clientIp: req.socket.remoteAddress }
+              : {}),
           });
           res.writeHead(response.status, response.headers);
           res.end(response.body);

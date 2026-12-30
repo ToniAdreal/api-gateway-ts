@@ -570,6 +570,13 @@ export interface OpenApiRoute {
    * lifecycle surface cannot drift from enforcement.
    */
   version?: RouteVersionConfig;
+  /**
+   * Presence declares that a CIDR allow/deny network policy gates
+   * this route before authentication (`403 IP_NOT_ALLOWED`). The
+   * ranges themselves are operator configuration and are never
+   * published in the spec. See `ip-access.ts`.
+   */
+  ipAccess?: true;
 }
 
 export type OpenApiDocument = Record<string, unknown>;
@@ -702,9 +709,12 @@ export function generateOpenApi(
               : "Missing or invalid API key (UNAUTHORIZED).",
         );
         responses["403"] = errorResponse(
-          route.requiredScopes !== undefined
-            ? `Token missing required scope(s) ${route.requiredScopes.join(", ")} (INSUFFICIENT_SCOPE), key not permitted on this route, or temporarily banned (FORBIDDEN_ROUTE / KEY_BANNED).`
-            : "Key not permitted on this route, or temporarily banned (FORBIDDEN_ROUTE / KEY_BANNED).",
+          (route.ipAccess === true
+            ? "Client address outside the route network policy (IP_NOT_ALLOWED, judged before authentication), "
+            : "") +
+            (route.requiredScopes !== undefined
+              ? `${route.ipAccess === true ? "token" : "Token"} missing required scope(s) ${route.requiredScopes.join(", ")} (INSUFFICIENT_SCOPE), key not permitted on this route, or temporarily banned (FORBIDDEN_ROUTE / KEY_BANNED).`
+              : `${route.ipAccess === true ? "key" : "Key"} not permitted on this route, or temporarily banned (FORBIDDEN_ROUTE / KEY_BANNED).`),
         );
         if (route.methods !== undefined) {
           responses["405"] = errorResponse(

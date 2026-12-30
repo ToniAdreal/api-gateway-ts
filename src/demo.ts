@@ -75,6 +75,14 @@ async function main(): Promise<void> {
         canary: { upstream: "checkout-v2", percent: 0 },
       },
       {
+        prefix: "/internal",
+        upstream: "echo",
+        methods: ["GET"],
+        // Network policy: only the documentation range may call,
+        // and forwarded addresses count only via the proxy range.
+        ipAccess: { allow: ["203.0.113.0/24"], trustedProxies: ["10.0.0.0/8"] },
+      },
+      {
         prefix: "/search",
         upstream: "echo",
         methods: ["GET"],
@@ -610,6 +618,26 @@ async function main(): Promise<void> {
     console.log(`${label} GET ${path} -> ${res.status} ${res.status === 422 ? res.body : ""}`);
   }
   console.log(`contract stats: ${JSON.stringify(gateway.contractStats())}`);
+
+  console.log("== ip access: /internal CIDR allowlist + trusted proxy ==");
+  for (const [label, clientIp, forwarded] of [
+    ["allowed peer  ", "203.0.113.7", undefined],
+    ["outside peer  ", "198.51.100.9", undefined],
+    ["spoofed XFF   ", "198.51.100.9", "203.0.113.7"],
+    ["via proxy     ", "10.0.0.2", "203.0.113.7"],
+  ] as const) {
+    const res = await gateway.handle({
+      method: "GET",
+      path: "/internal/status",
+      headers: {
+        "x-api-key": keyE.apiKey,
+        ...(forwarded !== undefined ? { "x-forwarded-for": forwarded } : {}),
+      },
+      clientIp,
+    });
+    console.log(`${label} peer=${clientIp} -> ${res.status}${res.status === 403 ? ` ${res.body}` : ""}`);
+  }
+  console.log(`ip access stats: ${JSON.stringify(gateway.ipAccessStats())}`);
 
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({

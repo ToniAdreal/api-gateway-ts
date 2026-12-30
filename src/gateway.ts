@@ -118,6 +118,14 @@ import {
   type PoolSnapshot,
 } from "./pool.js";
 import {
+  IpAccessConfigError,
+  judgeIpAccess,
+  resolveIpAccessPolicy,
+  type IpAccessConfig,
+  type IpAccessRouteStats,
+  type ResolvedIpAccessPolicy,
+} from "./ip-access.js";
+import {
   CanaryConfigError,
   CanarySplit,
   resolveCanaryConfig,
@@ -126,6 +134,23 @@ import {
   type CanaryVariant,
 } from "./canary.js";
 
+export {
+  cidrContains,
+  IpAccessConfigError,
+  judgeIpAccess,
+  parseCidr,
+  parseIpAddress,
+  resolveIpAccessPolicy,
+  MAX_IP_ACCESS_RANGES,
+  type CidrRange,
+  type ForwardedHandling,
+  type IpAccessConfig,
+  type IpAccessReason,
+  type IpAccessRouteStats,
+  type IpAccessVerdict,
+  type ParsedIp,
+  type ResolvedIpAccessPolicy,
+} from "./ip-access.js";
 export {
   CanaryConfigError,
   CanarySplit,
@@ -407,6 +432,15 @@ export {
  *    `503 CANARY_POOL_EXHAUSTED` instead of silently falling back
  *    to stable unless the route explicitly opts into fallback.
  *    See `canary.ts`.
+ * 16. CIDR access control (opt-in per route or gateway-wide) —
+ *    IPv4/IPv6 allow/deny ranges judged before authentication
+ *    (deny wins, route allow replaces gateway allow, denies
+ *    accumulate, `{ enabled: false }` opts a route out).
+ *    `X-Forwarded-For` is believed only from a declared trusted
+ *    proxy peer, walked right to left past trusted hops; a
+ *    spoofed header from an untrusted peer is ignored whole.
+ *    Denials are a named `403 IP_NOT_ALLOWED`, metered
+ *    unattributed. See `ip-access.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -418,6 +452,15 @@ export interface GatewayRequest {
   path: string;
   headers?: Record<string, string | string[] | undefined>;
   body?: string;
+  /**
+   * Transport peer address (the socket's remote address), supplied
+   * by the adapter — the `node:http` adapter fills it in. Judged
+   * against route/gateway `ipAccess` policies; on a policy route a
+   * missing or unparseable peer fails closed. Never read from a
+   * header: forwarded addresses are believed only through a
+   * declared trusted proxy. See `ip-access.ts`.
+   */
+  clientIp?: string;
 }
 
 export interface GatewayResponse {
@@ -484,6 +527,13 @@ export interface UpstreamRequest {
    * contract, defaults filled. Absent on routes without a contract.
    */
   parameters?: CoercedParameters;
+  /**
+   * Resolved client address on routes with an `ipAccess` policy:
+   * the transport peer, or the first untrusted hop of
+   * `X-Forwarded-For` when the peer is a declared trusted proxy.
+   * Absent on routes without a policy.
+   */
+  clientIp?: string;
 }
 
 export interface UpstreamResponse {
@@ -633,6 +683,16 @@ export interface RouteConfig {
    * `POST /admin/canary`. See `canary.ts`.
    */
   canary?: CanaryConfig;
+  /**
+   * Optional CIDR allow/deny network policy for this route, merged
+   * over the gateway-wide `ipAccess`: a route `allow` replaces the
+   * gateway `allow`, `deny` accumulates across both levels, and
+   * `{ enabled: false }` opts the route out entirely. Judged
+   * before authentication and CORS preflights; denials are
+   * `403 IP_NOT_ALLOWED`. `X-Forwarded-For` counts only when the
+   * transport peer matches `trustedProxies`. See `ip-access.ts`.
+   */
+  ipAccess?: IpAccessConfig;
   /** OpenAPI operation summary. Defaults to a generated per-method line. */
   summary?: string;
   /** OpenAPI operation description. */
@@ -730,6 +790,13 @@ export interface GatewayOptions {
    * pre-tracing behavior. See `tracing.ts`.
    */
   tracing?: TracingConfig;
+  /**
+   * Default CIDR allow/deny network policy for every route;
+   * routes may replace `allow`, add `deny` ranges, or opt out
+   * with `ipAccess: { enabled: false }`. Judged before
+   * authentication. See `ip-access.ts`.
+   */
+  ipAccess?: IpAccessConfig;
   /** Called with every usage-log entry (e.g. to append JSONL to a file). */
   onUsage?: (entry: UsageLogEntry) => void;
 }
@@ -1225,6 +1292,21 @@ export class ApiGateway {
     string,
     { checked: number; accepted: number; rejected: number; violations: number }
   >();
+  /** Resolved CIDR policy per route prefix; absent = no network gate. */
+  private readonly ipAccessByRoute = new Map<string, ResolvedIpAccessPolicy>();
+  private readonly ipAccessCounters = new Map<
+    string,
+    {
+      checked: number;
+      allowed: number;
+      denied: number;
+      deniedByDenylist: number;
+      deniedNotInAllowlist: number;
+      deniedUnjudgeable: number;
+      forwardedResolved: number;
+      forwardedIgnored: number;
+    }
+  >();
   /** Live canary split per route prefix; absent = no canary variant. */
   private readonly canaryByRoute = new Map<string, CanarySplit>();
   /** Canary-variant pool per route prefix, when the canary is a pool. */
@@ -1256,6 +1338,16 @@ export class ApiGateway {
     }
     if (!Array.isArray(options.routes) || options.routes.length === 0) {
       throw new GatewayConfigError("routes must be a non-empty array");
+    }
+    if (options.ipAccess !== undefined) {
+      try {
+        resolveIpAccessPolicy(options.ipAccess, undefined, "ipAccess");
+      } catch (err) {
+        if (err instanceof IpAccessConfigError) {
+          throw new GatewayConfigError(err.message);
+        }
+        throw err;
+      }
     }
     if (options.compression !== undefined) {
       try {
@@ -1510,6 +1602,33 @@ export class ApiGateway {
           throw err;
         }
       }
+      if (route.ipAccess !== undefined || options.ipAccess !== undefined) {
+        try {
+          const policy = resolveIpAccessPolicy(
+            options.ipAccess,
+            route.ipAccess,
+            `route ${route.prefix} ipAccess`,
+          );
+          if (policy !== undefined) {
+            this.ipAccessByRoute.set(route.prefix, policy);
+            this.ipAccessCounters.set(route.prefix, {
+              checked: 0,
+              allowed: 0,
+              denied: 0,
+              deniedByDenylist: 0,
+              deniedNotInAllowlist: 0,
+              deniedUnjudgeable: 0,
+              forwardedResolved: 0,
+              forwardedIgnored: 0,
+            });
+          }
+        } catch (err) {
+          if (err instanceof IpAccessConfigError) {
+            throw new GatewayConfigError(err.message);
+          }
+          throw err;
+        }
+      }
     }
     // JWT track wiring fails closed both ways: a JWT route without a
     // verifier could never authenticate anyone, and a verifier with no
@@ -1604,6 +1723,22 @@ export class ApiGateway {
                       members: route.canary.pool.members.map((m) => ({ ...m })),
                     },
                   }
+                : {}),
+            },
+          }
+        : {}),
+      ...(route.ipAccess !== undefined
+        ? {
+            ipAccess: {
+              ...route.ipAccess,
+              ...(route.ipAccess.allow !== undefined
+                ? { allow: [...route.ipAccess.allow] }
+                : {}),
+              ...(route.ipAccess.deny !== undefined
+                ? { deny: [...route.ipAccess.deny] }
+                : {}),
+              ...(route.ipAccess.trustedProxies !== undefined
+                ? { trustedProxies: [...route.ipAccess.trustedProxies] }
                 : {}),
             },
           }
@@ -2281,6 +2416,29 @@ export class ApiGateway {
     return out;
   }
 
+  /**
+   * CIDR policy counters per route with an active policy: checked,
+   * allowed, denied by named reason bucket, and forwarded-header
+   * handling. Denials are judged before authentication, so they
+   * meter here rather than against a principal.
+   */
+  ipAccessStats(): IpAccessRouteStats[] {
+    const out: IpAccessRouteStats[] = [];
+    for (const route of this.routes) {
+      const policy = this.ipAccessByRoute.get(route.prefix);
+      const counters = this.ipAccessCounters.get(route.prefix);
+      if (policy === undefined || counters === undefined) continue;
+      out.push({
+        route: route.prefix,
+        allow: policy.allow.map((range) => range.text),
+        deny: policy.deny.map((range) => range.text),
+        trustedProxies: policy.trustedProxies.map((range) => range.text),
+        ...counters,
+      });
+    }
+    return out;
+  }
+
   openApiDocument(): OpenApiDocument {
     // generateOpenApi keys 503/504 off the route's resilience presence;
     // hand it the resolved policy so gateway-level resilience (which
@@ -2288,10 +2446,18 @@ export class ApiGateway {
     const routes = this.routes.map((route) => {
       const resilience = this.resilienceByRoute.get(route.prefix);
       const idempotency = this.idempotencyByRoute.get(route.prefix);
+      const ipAccess = this.ipAccessByRoute.get(route.prefix);
+      const { ipAccess: _declared, ...rest } = route;
       return {
-        ...route,
+        ...rest,
         ...(resilience === undefined ? {} : { resilience }),
         ...(idempotency === undefined ? {} : { idempotency }),
+        // Presence only: the spec documents that a network policy
+        // gates the route (403 IP_NOT_ALLOWED), never the ranges.
+        ...(ipAccess !== undefined &&
+        (ipAccess.allow.length > 0 || ipAccess.deny.length > 0)
+          ? { ipAccess: true as const }
+          : {}),
       };
     });
     return generateOpenApi(routes, this.openApiInfo);
@@ -2499,6 +2665,51 @@ export class ApiGateway {
     const isAdminOrSpec =
       path === "/admin" || path.startsWith("/admin/") || path === "/openapi.json";
     const route = isAdminOrSpec ? undefined : this.matchRoute(path);
+    // Network gate first, before CORS preflights and authentication:
+    // a caller outside the route's CIDR policy gets a named 403 and
+    // learns nothing about origins, credentials, or scopes. The
+    // denial meters unattributed even when a key was presented.
+    let clientIp: string | undefined;
+    if (route !== undefined) {
+      const ipPolicy = this.ipAccessByRoute.get(route.prefix);
+      if (ipPolicy !== undefined) {
+        const counters = this.ipAccessCounters.get(route.prefix)!;
+        const verdict = judgeIpAccess(
+          ipPolicy,
+          req.clientIp,
+          headers["x-forwarded-for"],
+        );
+        counters.checked += 1;
+        if (verdict.forwarded === "resolved") counters.forwardedResolved += 1;
+        else if (verdict.forwarded === "ignored-untrusted") {
+          counters.forwardedIgnored += 1;
+        }
+        if (!verdict.allowed) {
+          counters.denied += 1;
+          if (verdict.reason === "denylist") counters.deniedByDenylist += 1;
+          else if (verdict.reason === "not-in-allowlist") {
+            counters.deniedNotInAllowlist += 1;
+          } else counters.deniedUnjudgeable += 1;
+          this.record(null, method, path, route.prefix, 403, "ip_not_allowed");
+          return {
+            status: 403,
+            headers: {
+              "content-type": "application/json",
+              "x-gateway-route": route.prefix,
+            },
+            body: JSON.stringify({
+              error: {
+                code: "IP_NOT_ALLOWED",
+                message: "client address is not permitted on this route",
+                reason: verdict.reason,
+              },
+            }),
+          };
+        }
+        counters.allowed += 1;
+        clientIp = verdict.clientIp;
+      }
+    }
     const policy = route === undefined ? undefined : this.corsByRoute.get(route.prefix);
     if (route !== undefined && policy !== undefined) {
       const counters = this.corsCounters.get(route.prefix)!;
@@ -2523,7 +2734,7 @@ export class ApiGateway {
           "x-gateway-route": route.prefix,
         });
       }
-      const response = await this.handleRequest(req, decision);
+      const response = await this.handleRequest(req, decision, clientIp);
       if (origin !== undefined) {
         if (matchCorsOrigin(policy, origin) !== undefined) counters.originAllowed += 1;
         else counters.originRejected += 1;
@@ -2554,12 +2765,13 @@ export class ApiGateway {
         headers: { ...merged, ...corsHeaders, vary: varyTokens.join(", ") },
       };
     }
-    return this.handleRequest(req, decision);
+    return this.handleRequest(req, decision, clientIp);
   }
 
   private async handleRequest(
     req: GatewayRequest,
     decision: EncodingDecision | undefined,
+    clientIp: string | undefined,
   ): Promise<GatewayResponse> {
     const method = (req.method ?? "").toUpperCase();
     const rawPath = typeof req.path === "string" && req.path.length > 0 ? req.path : "/";
@@ -3327,6 +3539,7 @@ export class ApiGateway {
         ...(coercedParameters !== undefined
           ? { parameters: coercedParameters }
           : {}),
+        ...(clientIp !== undefined ? { clientIp } : {}),
         keyId: key.id,
         ...(key.keyRecord !== undefined ? { credentialId: key.keyRecord.id } : {}),
         tenantId: key.tenantId,
@@ -3899,6 +4112,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "cors" && method === "GET") {
       return jsonResponse(200, { cors: this.corsStats() });
+    }
+    if (segments.length === 2 && segments[1] === "ip-access" && method === "GET") {
+      return jsonResponse(200, { ipAccess: this.ipAccessStats() });
     }
     if (segments.length === 2 && segments[1] === "contracts" && method === "GET") {
       return jsonResponse(200, { contracts: this.contractStats() });
