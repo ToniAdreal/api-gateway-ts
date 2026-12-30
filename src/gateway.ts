@@ -126,6 +126,14 @@ import {
   type ResolvedIpAccessPolicy,
 } from "./ip-access.js";
 import {
+  disabledFairQueueSnapshot,
+  FairQueueConfigError,
+  FairQueueScheduler,
+  resolveFairQueueConfig,
+  type FairQueueConfig,
+  type FairQueueSnapshot,
+} from "./fair-queue.js";
+import {
   CanaryConfigError,
   CanarySplit,
   resolveCanaryConfig,
@@ -165,6 +173,17 @@ export {
   type ResolvedCanaryConfig,
   type VariantStats,
 } from "./canary.js";
+export {
+  disabledFairQueueSnapshot,
+  FairQueueConfigError,
+  FairQueueScheduler,
+  resolveFairQueueConfig,
+  type FairQueueAdmission,
+  type FairQueueConfig,
+  type FairQueueSnapshot,
+  type FairQueueTenantStats,
+  type ResolvedFairQueueConfig,
+} from "./fair-queue.js";
 export {
   formatTraceparent,
   newSpanId,
@@ -797,6 +816,15 @@ export interface GatewayOptions {
    * authentication. See `ip-access.ts`.
    */
   ipAccess?: IpAccessConfig;
+  /**
+   * Weighted fair queuing for tenant isolation: per-tenant queues
+   * admitted by WFQ virtual finish tags under a global concurrency
+   * cap and a per-tenant cap, so one tenant's burst cannot occupy
+   * every upstream slot. Opt-in; unset means no queueing. Tenant
+   * identity is the authenticated principal's tenant (the same key
+   * quotas bill against). See `fair-queue.ts`.
+   */
+  fairQueue?: FairQueueConfig;
   /** Called with every usage-log entry (e.g. to append JSONL to a file). */
   onUsage?: (entry: UsageLogEntry) => void;
 }
@@ -857,6 +885,8 @@ export interface KeyUsage {
   cacheNotModified: number;
   /** Requests rejected because every pool member was ejected. */
   poolExhaustedRejections: number;
+  /** Requests rejected `TENANT_QUEUE_FULL` by the fair queue. */
+  queueFullRejections: number;
   /** Proxied requests served by a route's canary variant. */
   canaryRequests: number;
   /** Canary-assigned requests rerouted to stable under a fallback policy. */
@@ -1248,6 +1278,8 @@ export class ApiGateway {
   /** One dedupe store per enabled route, so each route's bound is exact. */
   private readonly idempotencyStores = new Map<string, IdempotencyStore>();
   private readonly quotas: TenantQuotaTracker;
+  /** Weighted fair-queuing scheduler; absent = no tenant queueing. */
+  private readonly fairQueue: FairQueueScheduler | undefined;
   /** Resolved version lifecycle per route prefix; absent = current. */
   private readonly versionByRoute = new Map<string, ResolvedRouteVersion>();
   /** Resolved CORS policy per route prefix; absent = no CORS surface. */
@@ -1335,6 +1367,18 @@ export class ApiGateway {
     } catch (err) {
       if (err instanceof QuotaConfigError) throw new GatewayConfigError(err.message);
       throw err;
+    }
+    if (options.fairQueue !== undefined) {
+      try {
+        this.fairQueue = new FairQueueScheduler(
+          resolveFairQueueConfig(options.fairQueue),
+        );
+      } catch (err) {
+        if (err instanceof FairQueueConfigError) {
+          throw new GatewayConfigError(err.message);
+        }
+        throw err;
+      }
     }
     if (!Array.isArray(options.routes) || options.routes.length === 0) {
       throw new GatewayConfigError("routes must be a non-empty array");
@@ -1849,6 +1893,7 @@ export class ApiGateway {
       cacheMisses: 0,
       cacheNotModified: 0,
       poolExhaustedRejections: 0,
+      queueFullRejections: 0,
       canaryRequests: 0,
       canaryFallbacks: 0,
       revokedKeyRejections: 0,
@@ -2437,6 +2482,17 @@ export class ApiGateway {
       });
     }
     return out;
+  }
+
+  /**
+   * Fair-queue state: caps, in-flight/queued totals, and per-tenant
+   * wait/throughput statistics with starvation flags. When no fair
+   * queue is configured, `enabled` is false and the rest is empty.
+   */
+  fairQueueStats(): FairQueueSnapshot {
+    return this.fairQueue === undefined
+      ? disabledFairQueueSnapshot()
+      : this.fairQueue.snapshot(this.now());
   }
 
   openApiDocument(): OpenApiDocument {
@@ -3291,8 +3347,8 @@ export class ApiGateway {
     //    spending a probe slot or a bucket token. The request is only
     //    counted against the quota once it is admitted past the bucket
     //    (step 11), so breaker/rate-limit rejections never consume it.
-    const quotaCheck = this.quotas.check(key.tenantId, this.now());
-    if (!quotaCheck.allowed) {
+    let quotaCheck = this.quotas.check(key.tenantId, this.now());
+    const quotaRejection = (): GatewayResponse => {
       releaseIdem();
       if (usage !== undefined) usage.quotaRejections += 1;
       const snap = quotaCheck.snapshot;
@@ -3324,6 +3380,59 @@ export class ApiGateway {
           },
         }),
       };
+    };
+    if (!quotaCheck.allowed) return quotaRejection();
+
+    // 9b. Weighted fair queuing (opt-in). The tenant queues only
+    //     after the quota check above has passed, so an over-quota
+    //     tenant never occupies queue space; a full tenant queue is
+    //     shed by name before any token, probe, or quota count is
+    //     spent. Admission is by WFQ finish tag under the global and
+    //     per-tenant concurrency caps; the slot is held through the
+    //     proxy attempt and released on every exit below. Cache hits
+    //     and idempotent replays returned earlier never queue (they
+    //     need no upstream slot), and upstream/pool member selection
+    //     still happens after dequeue, in step 12. Because waiting
+    //     separates the quota check from the commit, quota is
+    //     re-checked on dequeue so concurrent queued requests cannot
+    //     jointly slip past a hard limit.
+    let releaseFairSlot = (): void => {};
+    let queueWaitedMs: number | undefined;
+    if (this.fairQueue !== undefined) {
+      const admission = await this.fairQueue.acquire(key.tenantId, this.now);
+      if (!admission.admitted) {
+        releaseIdem();
+        if (usage !== undefined) usage.queueFullRejections += 1;
+        this.record(key, method, path, route.prefix, 429, "tenant_queue_full");
+        return {
+          status: 429,
+          headers: {
+            "content-type": "application/json",
+            ...versionHeaders,
+            ...quotaHeaders(quotaCheck.snapshot),
+            "retry-after": "1",
+            "x-gateway-route": route.prefix,
+          },
+          body: JSON.stringify({
+            error: {
+              code: "TENANT_QUEUE_FULL",
+              message: `tenant ${key.tenantId} queue is full (${admission.queued}/${admission.queueLimit} waiting)`,
+            },
+            queue: {
+              tenantId: key.tenantId,
+              queued: admission.queued,
+              queueLimit: admission.queueLimit,
+            },
+          }),
+        };
+      }
+      releaseFairSlot = admission.release;
+      queueWaitedMs = admission.waitedMs;
+      quotaCheck = this.quotas.check(key.tenantId, this.now());
+      if (!quotaCheck.allowed) {
+        releaseFairSlot();
+        return quotaRejection();
+      }
     }
 
     // 10. Circuit breaker (resilience-enabled routes only). Checked before
@@ -3334,6 +3443,7 @@ export class ApiGateway {
     if (breaker !== undefined) {
       const acquired = breaker.tryAcquire(this.now());
       if (!acquired.allowed) {
+        releaseFairSlot();
         releaseIdem();
         if (usage !== undefined) usage.circuitOpenRejections += 1;
         const snap = breaker.snapshot(this.now());
@@ -3428,6 +3538,7 @@ export class ApiGateway {
       );
     };
     if (pool !== undefined && pool.snapshot(this.now()).eligibleMembers === 0) {
+      releaseFairSlot();
       releaseIdem();
       if (probe) breaker?.releaseProbe();
       recordPoolExhausted();
@@ -3445,9 +3556,16 @@ export class ApiGateway {
       "x-ratelimit-limit": String(limit.capacity),
       "x-ratelimit-remaining": String(Math.floor(Math.max(0, bucket.tokens))),
       ...quotaHeaders(quotaCheck.snapshot),
+      ...(queueWaitedMs === undefined
+        ? {}
+        : {
+            "x-queue-wait-ms": String(queueWaitedMs),
+            "x-queue-tenant": key.tenantId,
+          }),
       "x-gateway-route": route.prefix,
     };
     if (!bucket.allowed) {
+      releaseFairSlot();
       releaseIdem();
       if (probe) breaker?.releaseProbe();
       if (usage !== undefined) usage.rateLimited += 1;
@@ -3494,6 +3612,7 @@ export class ApiGateway {
           // Last member ejected between the step-10b check and
           // selection. Same named 503; token and quota were
           // already committed at admission.
+          releaseFairSlot();
           releaseIdem();
           if (probe) breaker?.releaseProbe();
           recordPoolExhausted();
@@ -3607,6 +3726,7 @@ export class ApiGateway {
         key, method, path, route.prefix, 504, "upstream_timeout",
         canary === undefined ? undefined : servingVariant,
       );
+      releaseFairSlot();
       return errorResponse(504, "UPSTREAM_TIMEOUT", "upstream request timed out", {
         ...rateHeaders,
         ...circuitHeadersNow(),
@@ -3626,6 +3746,7 @@ export class ApiGateway {
         key, method, path, route.prefix, 502, "upstream_error",
         canary === undefined ? undefined : servingVariant,
       );
+      releaseFairSlot();
       return errorResponse(502, "UPSTREAM_ERROR", "upstream request failed", {
         ...rateHeaders,
         ...circuitHeadersNow(),
@@ -3729,6 +3850,7 @@ export class ApiGateway {
       if (ifNoneMatchMatches(headers["if-none-match"], etag)) {
         cacheCounters.notModified += 1;
         usage.cacheNotModified += 1;
+        releaseFairSlot();
         return {
           status: 304,
           headers: {
@@ -3744,6 +3866,7 @@ export class ApiGateway {
         };
       }
     }
+    releaseFairSlot();
     return {
       status,
       headers: {
@@ -3967,6 +4090,7 @@ export class ApiGateway {
         cacheMisses: 0,
         cacheNotModified: 0,
         poolExhaustedRejections: 0,
+        queueFullRejections: 0,
         canaryRequests: 0,
         canaryFallbacks: 0,
         revokedKeyRejections: 0,
@@ -4115,6 +4239,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "ip-access" && method === "GET") {
       return jsonResponse(200, { ipAccess: this.ipAccessStats() });
+    }
+    if (segments.length === 2 && segments[1] === "fair-queue" && method === "GET") {
+      return jsonResponse(200, { fairQueue: this.fairQueueStats() });
     }
     if (segments.length === 2 && segments[1] === "contracts" && method === "GET") {
       return jsonResponse(200, { contracts: this.contractStats() });

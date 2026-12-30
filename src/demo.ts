@@ -639,6 +639,50 @@ async function main(): Promise<void> {
   }
   console.log(`ip access stats: ${JSON.stringify(gateway.ipAccessStats())}`);
 
+  console.log("== fair queue: one upstream slot, acme burst vs beta ==");
+  {
+    const started: string[] = [];
+    const gates: (() => void)[] = [];
+    const fairGateway = new ApiGateway({
+      routes: [{ prefix: "/api", upstream: "slow" }],
+      upstreams: {
+        slow: (req) => {
+          started.push(`${req.tenantId}${req.upstreamPath}`);
+          return new Promise((resolve) => {
+            gates.push(() => resolve({ status: 200, body: "ok" }));
+          });
+        },
+      },
+      tenants: [{ id: "acme" }, { id: "beta" }],
+      fairQueue: { maxConcurrent: 1, perTenantQueueLimit: 2 },
+      abuse: { burstLimit: 1000 },
+      now: () => nowMs,
+    });
+    const acmeKey = fairGateway.createKey({ allowedPrefixes: ["*"], tenantId: "acme" });
+    const betaKey = fairGateway.createKey({ allowedPrefixes: ["*"], tenantId: "beta" });
+    const callFair = (apiKey: string, path: string) =>
+      fairGateway.handle({ method: "GET", path, headers: { "x-api-key": apiKey } });
+    const inFlight = [
+      callFair(acmeKey.apiKey, "/api/a0"),
+      callFair(acmeKey.apiKey, "/api/a1"),
+      callFair(acmeKey.apiKey, "/api/a2"),
+      callFair(betaKey.apiKey, "/api/b1"),
+    ];
+    const shed = await callFair(acmeKey.apiKey, "/api/a3");
+    console.log(`acme/a3 (queue full) -> ${shed.status} ${shed.body}`);
+    nowMs += 250;
+    while (gates.length > 0) {
+      gates.shift()?.();
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    const settled = await Promise.all(inFlight);
+    console.log(`upstream start order: ${started.join(", ")}`);
+    console.log(
+      `beta wait header: x-queue-wait-ms=${settled[3]!.headers["x-queue-wait-ms"]}`,
+    );
+    console.log(`fair queue stats: ${JSON.stringify(fairGateway.fairQueueStats())}`);
+  }
+
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({
     method: "GET",
