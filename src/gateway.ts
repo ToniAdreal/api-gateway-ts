@@ -55,6 +55,18 @@ import {
   type ResolvedJwtConfig,
 } from "./jwt.js";
 import {
+  authenticateClientCertificate,
+  certificateExpiryHeaders,
+  MtlsAuthError,
+  MtlsConfigError,
+  resolveMtlsConfig,
+  type ClientCertificateMetadata,
+  type MtlsConfig,
+  type MtlsIdentity,
+  type MtlsStats,
+  type ResolvedMtlsConfig,
+} from "./mtls.js";
+import {
   CorsConfigError,
   corsActualHeaders,
   judgeCorsPreflight,
@@ -345,6 +357,23 @@ export {
   type JwksDocument,
   type ResolvedJwtConfig,
 } from "./jwt.js";
+export {
+  authenticateClientCertificate,
+  certificateExpiryHeaders,
+  MtlsAuthError,
+  MtlsConfigError,
+  normalizeFingerprint256,
+  resolveMtlsConfig,
+  DEFAULT_CERT_EXPIRY_WARNING_MS,
+  type ClientCertificateMetadata,
+  type MtlsBinding,
+  type MtlsConfig,
+  type MtlsErrorCode,
+  type MtlsIdentity,
+  type MtlsStats,
+  type ResolvedMtlsBinding,
+  type ResolvedMtlsConfig,
+} from "./mtls.js";
 
 /**
  * api-gateway-ts core.
@@ -460,6 +489,15 @@ export {
  *    spoofed header from an untrusted peer is ignored whole.
  *    Denials are a named `403 IP_NOT_ALLOWED`, metered
  *    unattributed. See `ip-access.ts`.
+ * 17. mTLS client-certificate auth (opt-in per route) — routes may
+ *    require a client certificate (`auth: "mtls"`); `"either"` also
+ *    accepts one. The TLS terminator verifies the chain and supplies
+ *    verified metadata on the request object (never a header); the
+ *    gateway binds fingerprint/SAN to tenant + scopes and judges
+ *    expiry, revocation snapshot, and issuer allowlist fail-closed
+ *    with named `CERT_*` codes. Presenting a second credential kind
+ *    alongside a certificate is `401 AUTH_METHOD_MIXED`. See
+ *    `mtls.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -480,6 +518,16 @@ export interface GatewayRequest {
    * declared trusted proxy. See `ip-access.ts`.
    */
   clientIp?: string;
+  /**
+   * Verified client-certificate metadata from the TLS terminator
+   * that completed the mTLS handshake, supplied by the transport
+   * adapter. Judged on `auth: "mtls"` / `"either"` routes against
+   * `GatewayOptions.mtls` bindings. Never read from a header: a
+   * header-carried identity would be client-spoofable, so adapters
+   * must strip any inbound certificate headers and fill this field
+   * only from the handshake. See `mtls.ts`.
+   */
+  clientCertificate?: ClientCertificateMetadata;
 }
 
 export interface GatewayResponse {
@@ -523,11 +571,26 @@ export interface UpstreamRequest {
   /** Tenant the caller belongs to (`default` when unassigned). */
   tenantId: string;
   /** Which credential track authenticated the request. */
-  authType: "api-key" | "jwt";
+  authType: "api-key" | "jwt" | "mtls";
   /** JWT `sub` claim; present only for JWT-authenticated requests. */
   subject?: string;
-  /** Granted JWT scopes; present only for JWT-authenticated requests. */
+  /**
+   * Granted scopes; present for JWT- and mTLS-authenticated
+   * requests (token scope claim / certificate binding scopes).
+   */
   scopes?: string[];
+  /**
+   * Certificate identity summary; present only for
+   * mTLS-authenticated requests.
+   */
+  certificate?: {
+    subject: string;
+    subjectAltNames: string[];
+    fingerprint256: string;
+    issuer: string;
+    notAfter: number;
+    matchedBy: "fingerprint" | "subject-alt-name";
+  };
   /**
    * Per-attempt abort signal. The gateway aborts it when the route's
    * `timeoutMs` fires; cooperative handlers (e.g. `fetch` wrappers) should
@@ -576,10 +639,14 @@ export interface RateLimitConfig {
  * Which credential track a route accepts: `"api-key"` (default, the
  * `x-api-key` header), `"jwt"` (an OAuth 2.0 JWT bearer token), or
  * `"either"` (whichever verifies; when both are presented and valid,
- * the API key identity wins). An invalid credential of the other kind
- * never poisons a valid one.
+ * the API key identity wins), or `"mtls"` (a client certificate
+ * verified by the TLS terminator; on `"either"` routes a certificate
+ * is also accepted). An invalid credential of another kind never
+ * poisons a valid one — except beside a certificate: a certificate
+ * plus a second valid credential kind is ambiguous identity and
+ * fails closed as `401 AUTH_METHOD_MIXED`.
  */
-export type RouteAuthMode = "api-key" | "jwt" | "either";
+export type RouteAuthMode = "api-key" | "jwt" | "mtls" | "either";
 
 export interface RouteConfig {
   /** Path prefix this route owns, e.g. "/api". Longest matching prefix wins. */
@@ -589,16 +656,19 @@ export interface RouteConfig {
   /** Optional method allowlist (case-insensitive). Omit to allow all. */
   methods?: string[];
   /**
-   * Credential track for this route (default `"api-key"`). `"jwt"` and
-   * `"either"` require `GatewayOptions.jwt` to be configured.
+   * Credential track for this route (default `"api-key"`). `"jwt"`
+   * and `"either"` require `GatewayOptions.jwt`; `"mtls"` and
+   * `"either"` accept certificates when `GatewayOptions.mtls` is
+   * configured (`"mtls"` without it is a construction error).
    */
   auth?: RouteAuthMode;
   /**
-   * Scopes a JWT caller's token must carry (all of them) to call this
-   * route; insufficient scope is `403 INSUFFICIENT_SCOPE` naming the
-   * missing scopes. Only valid with `auth: "jwt"` or `"either"`; on
-   * an `"either"` route, API-key callers are authorized by their
-   * route-prefix permission instead and are not scope-gated.
+   * Scopes a JWT token or certificate binding must carry (all of
+   * them) to call this route; insufficient scope is
+   * `403 INSUFFICIENT_SCOPE` naming the missing scopes. Only valid
+   * with `auth: "jwt"`, `"mtls"`, or `"either"`; on an `"either"`
+   * route, API-key callers are authorized by their route-prefix
+   * permission instead and are not scope-gated.
    */
   requiredScopes?: string[];
   /** Optional per-route rate limit; falls back to the gateway default. */
@@ -775,6 +845,16 @@ export interface GatewayOptions {
    */
   jwt?: JwtConfig;
   /**
+   * mTLS client-certificate auth for routes declaring
+   * `auth: "mtls"` (and certificate callers on `"either"` routes):
+   * fingerprint/SAN bindings to tenant + scopes, issuer allowlist,
+   * and a revocation snapshot with freshness bound. Configuring it
+   * with no route that can accept a certificate (or declaring an
+   * `"mtls"` route without it) is a construction error. See
+   * `mtls.ts`.
+   */
+  mtls?: MtlsConfig;
+  /**
    * OpenAPI document served at `GET /openapi.json`. Enabled by default;
    * the document is generated from the route table (including every
    * `requestSchema`) and needs no API key, so disable it where the
@@ -845,7 +925,7 @@ export interface KeyUsage {
   label: string;
   tenantId: string;
   /** Which credential track this principal authenticates with. */
-  authType: "api-key" | "jwt";
+  authType: "api-key" | "jwt" | "mtls";
   /** Every request attributed to this key (auth passed), whatever the outcome. */
   totalRequests: number;
   /** Requests forwarded to an upstream (including upstream 5xx and throws). */
@@ -871,7 +951,7 @@ export interface KeyUsage {
   idempotencyConflicts: number;
   /** Requests rejected by the tenant's hard quota before the token bucket. */
   quotaRejections: number;
-  /** Requests rejected by a route `requiredScopes` gate (JWT callers). */
+  /** Requests rejected by a route `requiredScopes` gate (JWT/mTLS callers). */
   scopeRejections: number;
   /** Authorized calls to routes in their deprecation window. */
   deprecatedCalls: number;
@@ -926,7 +1006,7 @@ export interface UsageLogEntry {
   keyId: string | null;
   tenantId: string | null;
   /** Credential track that authenticated; null when unattributed. */
-  authType: "api-key" | "jwt" | null;
+  authType: "api-key" | "jwt" | "mtls" | null;
   method: string;
   path: string;
   route: string | null;
@@ -1076,12 +1156,13 @@ interface KeyRecord {
  * enforcement machinery.
  */
 interface Principal {
-  /** API key id, or `jwt:<sub>` for a JWT caller. */
+  /** API key id, `jwt:<sub>`, or the certificate binding's principal id. */
   id: string;
   tenantId: string;
-  kind: "api-key" | "jwt";
+  kind: "api-key" | "jwt" | "mtls";
   keyRecord?: KeyRecord;
   identity?: JwtIdentity;
+  certIdentity?: MtlsIdentity;
 }
 
 interface Bucket {
@@ -1353,6 +1434,23 @@ export class ApiGateway {
   private readonly traceStore = new AsyncLocalStorage<TraceContext>();
   /** Resolved JWT verifier config; absent when no route accepts JWTs. */
   private readonly jwt: ResolvedJwtConfig | undefined;
+  /** Resolved mTLS config; absent when no route accepts certificates. */
+  private readonly mtls: ResolvedMtlsConfig | undefined;
+  private readonly mtlsCounters = {
+    authenticated: 0,
+    rejections: {} as Record<string, number>,
+    expiryWarnings: 0,
+    mixedMethodRejections: 0,
+  };
+  /**
+   * Per-request certificate expiry-warning headers, set when a
+   * certificate authenticates inside its warning window and merged
+   * onto the finished response in `handle()` (after cache and
+   * idempotency stores settle, like the traceparent echo).
+   */
+  private readonly certWarningStore = new AsyncLocalStorage<{
+    headers: Record<string, string>;
+  }>();
 
   private readonly keys = new Map<string, KeyRecord>();
   private readonly buckets = new Map<string, Bucket>();
@@ -1405,6 +1503,8 @@ export class ApiGateway {
     }
     const seenPrefixes = new Set<string>();
     let jwtRouteCount = 0;
+    let mtlsRouteCount = 0;
+    let eitherRouteCount = 0;
     for (const route of options.routes) {
       if (typeof route.prefix !== "string" || !route.prefix.startsWith("/")) {
         throw new GatewayConfigError(
@@ -1432,13 +1532,16 @@ export class ApiGateway {
         route.auth !== undefined &&
         route.auth !== "api-key" &&
         route.auth !== "jwt" &&
+        route.auth !== "mtls" &&
         route.auth !== "either"
       ) {
         throw new GatewayConfigError(
-          `route ${route.prefix} auth must be "api-key", "jwt", or "either": ${String(route.auth)}`,
+          `route ${route.prefix} auth must be "api-key", "jwt", "mtls", or "either": ${String(route.auth)}`,
         );
       }
       if (route.auth === "jwt" || route.auth === "either") jwtRouteCount += 1;
+      if (route.auth === "mtls") mtlsRouteCount += 1;
+      if (route.auth === "either") eitherRouteCount += 1;
       if (route.requiredScopes !== undefined) {
         if (
           !Array.isArray(route.requiredScopes) ||
@@ -1451,7 +1554,7 @@ export class ApiGateway {
         }
         if ((route.auth ?? "api-key") === "api-key") {
           throw new GatewayConfigError(
-            `route ${route.prefix} requiredScopes needs auth "jwt" or "either" (API-key callers are authorized by route permission, not scopes)`,
+            `route ${route.prefix} requiredScopes needs auth "jwt", "mtls", or "either" (API-key callers are authorized by route permission, not scopes)`,
           );
         }
       }
@@ -1693,6 +1796,38 @@ export class ApiGateway {
       } catch (err) {
         if (err instanceof JwtConfigError) throw new GatewayConfigError(err.message);
         throw err;
+      }
+    }
+    // Same fail-closed wiring for the certificate track: an "mtls"
+    // route without bindings could never authenticate anyone, and
+    // bindings no route can accept are dead config.
+    if (mtlsRouteCount > 0 && options.mtls === undefined) {
+      throw new GatewayConfigError(
+        'routes declare auth "mtls" but GatewayOptions.mtls is not configured',
+      );
+    }
+    if (
+      options.mtls !== undefined &&
+      mtlsRouteCount === 0 &&
+      eitherRouteCount === 0
+    ) {
+      throw new GatewayConfigError(
+        'GatewayOptions.mtls is configured but no route declares auth "mtls" or "either"',
+      );
+    }
+    if (options.mtls !== undefined) {
+      try {
+        this.mtls = resolveMtlsConfig(options.mtls);
+      } catch (err) {
+        if (err instanceof MtlsConfigError) throw new GatewayConfigError(err.message);
+        throw err;
+      }
+      for (const binding of this.mtls.bindings) {
+        if (!this.quotas.has(binding.tenantId)) {
+          throw new GatewayConfigError(
+            `mtls binding ${binding.principalId} references unknown tenant id: ${binding.tenantId}`,
+          );
+        }
       }
     }
     // Deep-clone route declarations so later caller-side mutation of a
@@ -2514,6 +2649,11 @@ export class ApiGateway {
         (ipAccess.allow.length > 0 || ipAccess.deny.length > 0)
           ? { ipAccess: true as const }
           : {}),
+        // Presence only, same rule: an "either" route accepts
+        // certificates only when bindings are configured.
+        ...(this.mtls !== undefined && route.auth === "either"
+          ? { mtls: true as const }
+          : {}),
       };
     });
     return generateOpenApi(routes, this.openApiInfo);
@@ -2563,16 +2703,35 @@ export class ApiGateway {
     // below, after CORS and tracing decoration — so cache and
     // idempotency stores always keep the identity body.
     const decision = this.encodingDecision(req);
+    // Certificate expiry-warning headers are decided inside the
+    // chain (only when a certificate actually authenticates) and
+    // merged here, after the stores settle, like the traceparent.
+    const certWarning: { headers: Record<string, string> } = { headers: {} };
+    const runInner = () =>
+      this.certWarningStore.run(certWarning, () =>
+        this.handleInner(req, decision),
+      );
+    const withCertWarning = (response: GatewayResponse): GatewayResponse =>
+      Object.keys(certWarning.headers).length === 0
+        ? response
+        : {
+            ...response,
+            headers: { ...response.headers, ...certWarning.headers },
+          };
     if (!this.tracing.enabled) {
-      return this.applyCompression(req, await this.handleInner(req, decision), decision);
+      return this.applyCompression(
+        req,
+        withCertWarning(await runInner()),
+        decision,
+      );
     }
     const headers = normalizeHeaders(req.headers);
     const ctx = resolveTraceContext(headers["traceparent"], this.tracing);
     if (ctx.source === "propagated") this.tracingCounters.propagated += 1;
     else if (ctx.source === "generated") this.tracingCounters.generated += 1;
     else this.tracingCounters.invalidDowngraded += 1;
-    const response = await this.traceStore.run(ctx, () =>
-      this.handleInner(req, decision),
+    const response = withCertWarning(
+      await this.traceStore.run(ctx, runInner),
     );
     // Echo the gateway hop's context so the caller can correlate its
     // logs with the gateway's and the upstream's. This runs after the
@@ -2703,6 +2862,23 @@ export class ApiGateway {
     counters.bytesIn += Buffer.byteLength(body);
     counters.bytesOut += gzipped.body.length;
     return { status: response.status, headers: gzipped.headers, body: gzipped.body };
+  }
+
+  /** mTLS certificate-track counters for operators. */
+  mtlsStats(): MtlsStats {
+    return {
+      enabled: this.mtls !== undefined,
+      bindings: this.mtls?.bindings.length ?? 0,
+      revokedFingerprints: this.mtls?.revokedFingerprints.size ?? 0,
+      revocationSnapshotAgeMs:
+        this.mtls?.revocationSnapshotAt === undefined
+          ? null
+          : Math.max(0, this.now() - this.mtls.revocationSnapshotAt),
+      authenticated: this.mtlsCounters.authenticated,
+      rejections: { ...this.mtlsCounters.rejections },
+      expiryWarnings: this.mtlsCounters.expiryWarnings,
+      mixedMethodRejections: this.mtlsCounters.mixedMethodRejections,
+    };
   }
 
   /** Trace-context counters for operators. */
@@ -2910,12 +3086,46 @@ export class ApiGateway {
             kind: "jwt",
             identity,
           };
+    // Certificate track: judged independently like the others. The
+    // metadata comes from the transport adapter (terminator-verified),
+    // never from a header. A failure is only *reported* on routes
+    // that accept certificates; elsewhere it is ignored whole, so a
+    // partner cert riding along on an API-key route changes nothing.
+    let certIdentity: MtlsIdentity | undefined;
+    let certFailure: MtlsAuthError | undefined;
+    if (req.clientCertificate !== undefined && this.mtls !== undefined) {
+      try {
+        certIdentity = authenticateClientCertificate(
+          req.clientCertificate,
+          this.mtls,
+          this.now(),
+        );
+      } catch (err) {
+        if (err instanceof MtlsAuthError) {
+          certFailure = err;
+        } else {
+          throw err;
+        }
+      }
+    }
+    const certPrincipal: Principal | undefined =
+      certIdentity === undefined
+        ? undefined
+        : {
+            id: certIdentity.principalId,
+            tenantId: certIdentity.tenantId,
+            kind: "mtls",
+            certIdentity,
+          };
 
     if (route === undefined) {
-      const principal = keyPrincipal ?? jwtPrincipal;
+      const principal = keyPrincipal ?? jwtPrincipal ?? certPrincipal;
       if (principal === undefined) {
         if (deadKey !== undefined) {
           return this.rejectDeadKey(deadKey, method, path, null);
+        }
+        if (certFailure !== undefined) {
+          return this.rejectCertificate(certFailure, method, path, null);
         }
         if (jwtFailure !== undefined) {
           this.record(null, method, path, null, 401, "jwt_rejected");
@@ -2937,27 +3147,75 @@ export class ApiGateway {
     //    a valid credential of the wrong kind is attributed in the
     //    log so operators can see the client used the wrong track.
     const authMode = route.auth ?? "api-key";
+    // A verified certificate beside a second valid credential kind is
+    // ambiguous identity (which principal meters, bans, bills?) and
+    // fails closed on routes that accept certificates. Invalid
+    // credentials of the other kind never poison, as before.
+    if (
+      (authMode === "mtls" || authMode === "either") &&
+      certPrincipal !== undefined &&
+      (keyPrincipal !== undefined || jwtPrincipal !== undefined)
+    ) {
+      this.mtlsCounters.mixedMethodRejections += 1;
+      this.touchUsage(certPrincipal).totalRequests += 1;
+      this.record(certPrincipal, method, path, route.prefix, 401, "auth_method_mixed");
+      return errorResponse(
+        401,
+        "AUTH_METHOD_MIXED",
+        "present exactly one credential kind: a client certificate must not be combined with an API key or JWT",
+        { "x-gateway-route": route.prefix },
+      );
+    }
     const principal =
       authMode === "api-key"
         ? keyPrincipal
         : authMode === "jwt"
           ? jwtPrincipal
-          : (keyPrincipal ?? jwtPrincipal);
+          : authMode === "mtls"
+            ? certPrincipal
+            : (keyPrincipal ?? jwtPrincipal ?? certPrincipal);
     if (principal === undefined) {
-      if (authMode !== "jwt" && deadKey !== undefined) {
+      if (
+        (authMode === "api-key" || authMode === "either") &&
+        deadKey !== undefined
+      ) {
         return this.rejectDeadKey(deadKey, method, path, route.prefix);
       }
-      if (authMode !== "api-key" && bearer !== undefined && jwtFailure !== undefined) {
+      if (
+        (authMode === "mtls" || authMode === "either") &&
+        certFailure !== undefined
+      ) {
+        return this.rejectCertificate(certFailure, method, path, route.prefix);
+      }
+      if (
+        (authMode === "jwt" || authMode === "either") &&
+        bearer !== undefined &&
+        jwtFailure !== undefined
+      ) {
         this.record(null, method, path, route.prefix, 401, "jwt_rejected");
         return jwtErrorResponse(jwtFailure);
       }
       const wrongKind =
-        authMode === "jwt" ? keyPrincipal : authMode === "api-key" ? jwtPrincipal : undefined;
+        authMode === "jwt"
+          ? (keyPrincipal ?? certPrincipal)
+          : authMode === "api-key"
+            ? (jwtPrincipal ?? certPrincipal)
+            : authMode === "mtls"
+              ? (keyPrincipal ?? jwtPrincipal)
+              : undefined;
       if (wrongKind !== undefined) {
         this.touchUsage(wrongKind).totalRequests += 1;
         this.record(wrongKind, method, path, route.prefix, 401, "unauthorized");
       } else {
         this.record(null, method, path, route.prefix, 401, "unauthorized");
+      }
+      if (authMode === "mtls") {
+        return errorResponse(
+          401,
+          "CERT_MISSING",
+          "this route requires a client certificate (mTLS)",
+          { "x-gateway-route": route.prefix },
+        );
       }
       if (authMode === "jwt") {
         return errorResponse(
@@ -2978,15 +3236,26 @@ export class ApiGateway {
     const usage = this.touchUsage(principal);
     usage.totalRequests += 1;
     if (principal.keyRecord !== undefined) this.markKeyUse(principal.keyRecord);
+    if (principal.certIdentity !== undefined) {
+      this.mtlsCounters.authenticated += 1;
+      if (principal.certIdentity.expiringSoon) {
+        this.mtlsCounters.expiryWarnings += 1;
+        const holder = this.certWarningStore.getStore();
+        if (holder !== undefined) {
+          holder.headers = certificateExpiryHeaders(principal.certIdentity);
+        }
+      }
+    }
     // Downstream enforcement keys on the principal id/tenant for both
     // tracks; `key` is that principal.
     const key = principal;
 
-    // 3. JWT identity binding: the tenant claim must name a declared
-    //    tenant (an unknown tenant never silently bills `default`),
-    //    and the token's scopes must cover the route's requiredScopes.
-    if (principal.kind === "jwt") {
-      if (!this.quotas.has(principal.tenantId)) {
+    // 3. Identity binding: a JWT tenant claim must name a declared
+    //    tenant (an unknown tenant never silently bills `default`;
+    //    certificate binding tenants are checked at construction),
+    //    and token/binding scopes must cover requiredScopes.
+    if (principal.kind === "jwt" || principal.kind === "mtls") {
+      if (principal.kind === "jwt" && !this.quotas.has(principal.tenantId)) {
         usage.forbidden += 1;
         this.record(principal, method, path, route.prefix, 403, "jwt_unknown_tenant");
         return errorResponse(
@@ -2997,7 +3266,9 @@ export class ApiGateway {
         );
       }
       if (route.requiredScopes !== undefined) {
-        const granted = new Set(principal.identity!.scopes);
+        const granted = new Set(
+          principal.identity?.scopes ?? principal.certIdentity!.scopes,
+        );
         const missing = route.requiredScopes.filter((s) => !granted.has(s));
         if (missing.length > 0) {
           usage.scopeRejections += 1;
@@ -3006,13 +3277,20 @@ export class ApiGateway {
             status: 403,
             headers: {
               "content-type": "application/json",
-              "www-authenticate": `Bearer realm="api-gateway", error="insufficient_scope", scope="${route.requiredScopes.join(" ")}"`,
+              // RFC 6750 challenge only where a bearer credential
+              // was presented; certificate callers get the named
+              // body without a challenge they cannot answer.
+              ...(principal.kind === "jwt"
+                ? {
+                    "www-authenticate": `Bearer realm="api-gateway", error="insufficient_scope", scope="${route.requiredScopes.join(" ")}"`,
+                  }
+                : {}),
               "x-gateway-route": route.prefix,
             },
             body: JSON.stringify({
               error: {
                 code: "INSUFFICIENT_SCOPE",
-                message: `token is missing required scope(s): ${missing.join(", ")}`,
+                message: `${principal.kind === "jwt" ? "token" : "certificate binding"} is missing required scope(s): ${missing.join(", ")}`,
                 requiredScopes: [...route.requiredScopes],
                 missingScopes: missing,
               },
@@ -3666,6 +3944,19 @@ export class ApiGateway {
         ...(key.identity?.subject !== undefined
           ? { subject: key.identity.subject, scopes: [...key.identity.scopes] }
           : {}),
+        ...(key.certIdentity !== undefined
+          ? {
+              scopes: [...key.certIdentity.scopes],
+              certificate: {
+                subject: key.certIdentity.subject,
+                subjectAltNames: [...key.certIdentity.subjectAltNames],
+                fingerprint256: key.certIdentity.fingerprint256,
+                issuer: key.certIdentity.issuer,
+                notAfter: key.certIdentity.notAfter,
+                matchedBy: key.certIdentity.matchedBy,
+              },
+            }
+          : {}),
       });
       const failed = outcome.kind !== "response" || outcome.response.status >= 500;
       pool?.recordOutcome(memberName, !failed, this.now());
@@ -4066,7 +4357,11 @@ export class ApiGateway {
     if (usage === undefined) {
       usage = {
         keyId: principal.id,
-        label: principal.identity?.subject ?? principal.keyRecord?.label ?? "",
+        label:
+          principal.identity?.subject ??
+          principal.certIdentity?.label ??
+          principal.keyRecord?.label ??
+          "",
         tenantId: principal.tenantId,
         authType: principal.kind,
         totalRequests: 0,
@@ -4103,6 +4398,23 @@ export class ApiGateway {
     // per-request tenant).
     usage.tenantId = principal.tenantId;
     return usage;
+  }
+
+  private rejectCertificate(
+    failure: MtlsAuthError,
+    method: string,
+    path: string,
+    routePrefix: string | null,
+  ): GatewayResponse {
+    this.mtlsCounters.rejections[failure.code] =
+      (this.mtlsCounters.rejections[failure.code] ?? 0) + 1;
+    this.record(null, method, path, routePrefix, failure.httpStatus, "mtls_rejected");
+    return errorResponse(
+      failure.httpStatus,
+      failure.code,
+      failure.message,
+      routePrefix === null ? {} : { "x-gateway-route": routePrefix },
+    );
   }
 
   private record(
@@ -4233,6 +4545,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "tracing" && method === "GET") {
       return jsonResponse(200, { tracing: this.tracingStats() });
+    }
+    if (segments.length === 2 && segments[1] === "mtls" && method === "GET") {
+      return jsonResponse(200, { mtls: this.mtlsStats() });
     }
     if (segments.length === 2 && segments[1] === "cors" && method === "GET") {
       return jsonResponse(200, { cors: this.corsStats() });

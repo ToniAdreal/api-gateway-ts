@@ -558,8 +558,15 @@ export interface OpenApiRoute {
    * operation's scope list); `"either"` declares API-key OR bearer as
    * two alternative security requirements.
    */
-  auth?: "api-key" | "jwt" | "either";
-  /** Scopes a JWT caller's token must carry on this route. */
+  auth?: "api-key" | "jwt" | "mtls" | "either";
+  /**
+   * Presence declares certificate callers are accepted on an
+   * `"either"` route (gateway mTLS bindings configured), adding the
+   * `MutualTlsAuth` alternative to the operation security. Binding
+   * details are operator configuration and never published.
+   */
+  mtls?: true;
+  /** Scopes a JWT token or certificate binding must carry on this route. */
   requiredScopes?: string[];
   /**
    * Version lifecycle the gateway enforces on this route. A declared
@@ -704,9 +711,11 @@ export function generateOpenApi(
         responses["401"] = errorResponse(
           authMode === "jwt"
             ? "Missing or invalid JWT bearer token (JWT_MISSING_TOKEN / JWT_* verification codes)."
-            : authMode === "either"
-              ? "Missing or invalid API key or JWT bearer token (UNAUTHORIZED / JWT_* verification codes)."
-              : "Missing or invalid API key (UNAUTHORIZED).",
+            : authMode === "mtls"
+              ? "Missing or invalid client certificate (CERT_MISSING / CERT_* codes; AUTH_METHOD_MIXED when combined with another credential kind)."
+              : authMode === "either"
+                ? "Missing or invalid API key, JWT bearer token, or client certificate (UNAUTHORIZED / JWT_* / CERT_* codes)."
+                : "Missing or invalid API key (UNAUTHORIZED).",
         );
         responses["403"] = errorResponse(
           (route.ipAccess === true
@@ -812,12 +821,15 @@ export function generateOpenApi(
           security:
             authMode === "jwt"
               ? [{ BearerAuth: [...(route.requiredScopes ?? [])] }]
-              : authMode === "either"
-                ? [
-                    { ApiKeyAuth: [] },
-                    { BearerAuth: [...(route.requiredScopes ?? [])] },
-                  ]
-                : [{ ApiKeyAuth: [] }],
+              : authMode === "mtls"
+                ? [{ MutualTlsAuth: [] }]
+                : authMode === "either"
+                  ? [
+                      { ApiKeyAuth: [] },
+                      { BearerAuth: [...(route.requiredScopes ?? [])] },
+                      ...(route.mtls === true ? [{ MutualTlsAuth: [] }] : []),
+                    ]
+                  : [{ ApiKeyAuth: [] }],
         };
         if (route.description !== undefined) operation["description"] = route.description;
         if (routeVersion !== undefined) {
@@ -890,6 +902,7 @@ export function generateOpenApi(
   }
 
   const usesJwt = routes.some((r) => r.auth === "jwt" || r.auth === "either");
+  const usesMtls = routes.some((r) => r.auth === "mtls" || r.mtls === true);
   const document: OpenApiDocument = {
     openapi: "3.1.0",
     info: {
@@ -915,6 +928,15 @@ export function generateOpenApi(
                 bearerFormat: "JWT",
                 description:
                   "OAuth 2.0 JWT bearer token, verified against the gateway's configured JWKS/secrets (HS256/RS256). Routes list their required scopes in the operation security requirement.",
+              },
+            }
+          : {}),
+        ...(usesMtls
+          ? {
+              MutualTlsAuth: {
+                type: "mutualTLS",
+                description:
+                  "Client certificate verified by the TLS terminator (mTLS handshake); the gateway binds the certificate fingerprint/SAN to a tenant and scopes and judges expiry and revocation. Presenting a second credential kind beside the certificate is rejected (AUTH_METHOD_MIXED).",
               },
             }
           : {}),

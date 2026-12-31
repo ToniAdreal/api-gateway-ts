@@ -1,4 +1,4 @@
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { gunzipSync } from "node:zlib";
 import { ApiGateway, cohortBucket, type GatewayResponse } from "./gateway.js";
 
@@ -681,6 +681,78 @@ async function main(): Promise<void> {
       `beta wait header: x-queue-wait-ms=${settled[3]!.headers["x-queue-wait-ms"]}`,
     );
     console.log(`fair queue stats: ${JSON.stringify(fairGateway.fairQueueStats())}`);
+  }
+
+  console.log("== mtls: /partner requires a bound client certificate ==");
+  {
+    const DAY = 86_400_000;
+    const fp = createHash("sha256").update("demo-partner-cert").digest("hex");
+    const mtlsGateway = new ApiGateway({
+      routes: [{ prefix: "/partner", upstream: "echo", auth: "mtls" }],
+      upstreams: {
+        echo: (req) => ({
+          status: 200,
+          body: JSON.stringify({ principal: req.keyId, authType: req.authType }),
+        }),
+      },
+      tenants: [{ id: "acme" }],
+      mtls: {
+        bindings: [
+          {
+            fingerprint256: fp,
+            principalId: "partner-a",
+            tenantId: "acme",
+            scopes: ["orders:read"],
+          },
+        ],
+        allowedIssuers: ["CN=Partner CA"],
+      },
+      now: () => nowMs,
+    });
+    const partnerCert = {
+      subject: "CN=partner-a",
+      subjectAltNames: ["partner-a.example"],
+      fingerprint256: fp,
+      issuer: "CN=Partner CA",
+      notBefore: nowMs - 30 * DAY,
+      notAfter: nowMs + 90 * DAY,
+    };
+    const show = (label: string, res: GatewayResponse) =>
+      console.log(
+        `${label}: ${res.status} ${typeof res.body === "string" ? res.body : "<bytes>"}` +
+          (res.headers["x-client-certificate-expiring"] !== undefined
+            ? ` [cert expiring, not-after ${res.headers["x-client-certificate-not-after"]}]`
+            : ""),
+      );
+    show(
+      "no certificate",
+      await mtlsGateway.handle({ method: "GET", path: "/partner/orders" }),
+    );
+    show(
+      "bound certificate",
+      await mtlsGateway.handle({
+        method: "GET",
+        path: "/partner/orders",
+        clientCertificate: partnerCert,
+      }),
+    );
+    show(
+      "expiring in 3d",
+      await mtlsGateway.handle({
+        method: "GET",
+        path: "/partner/orders",
+        clientCertificate: { ...partnerCert, notAfter: nowMs + 3 * DAY },
+      }),
+    );
+    show(
+      "expired certificate",
+      await mtlsGateway.handle({
+        method: "GET",
+        path: "/partner/orders",
+        clientCertificate: { ...partnerCert, notAfter: nowMs - DAY },
+      }),
+    );
+    console.log(`mtls stats: ${JSON.stringify(mtlsGateway.mtlsStats())}`);
   }
 
   console.log("== admin: circuits ==");
