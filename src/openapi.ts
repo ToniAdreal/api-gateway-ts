@@ -558,7 +558,13 @@ export interface OpenApiRoute {
    * operation's scope list); `"either"` declares API-key OR bearer as
    * two alternative security requirements.
    */
-  auth?: "api-key" | "jwt" | "mtls" | "either";
+  auth?: "api-key" | "jwt" | "mtls" | "oauth" | "either";
+  /**
+   * Bearer tracks an `"either"` route actually accepts (gateway
+   * wiring presence). Omitted means the historical default: JWT
+   * only. `"oauth"` adds the `OAuthBearerAuth` alternative.
+   */
+  bearerTracks?: readonly ("jwt" | "oauth")[];
   /**
    * Presence declares certificate callers are accepted on an
    * `"either"` route (gateway mTLS bindings configured), adding the
@@ -711,11 +717,13 @@ export function generateOpenApi(
         responses["401"] = errorResponse(
           authMode === "jwt"
             ? "Missing or invalid JWT bearer token (JWT_MISSING_TOKEN / JWT_* verification codes)."
-            : authMode === "mtls"
-              ? "Missing or invalid client certificate (CERT_MISSING / CERT_* codes; AUTH_METHOD_MIXED when combined with another credential kind)."
-              : authMode === "either"
-                ? "Missing or invalid API key, JWT bearer token, or client certificate (UNAUTHORIZED / JWT_* / CERT_* codes)."
-                : "Missing or invalid API key (UNAUTHORIZED).",
+            : authMode === "oauth"
+              ? "Missing or inactive OAuth bearer token (OAUTH_MISSING_TOKEN / TOKEN_* introspection codes)."
+              : authMode === "mtls"
+                ? "Missing or invalid client certificate (CERT_MISSING / CERT_* codes; AUTH_METHOD_MIXED when combined with another credential kind)."
+                : authMode === "either"
+                  ? "Missing or invalid API key, bearer token, or client certificate (UNAUTHORIZED / JWT_* / TOKEN_* / CERT_* codes)."
+                  : "Missing or invalid API key (UNAUTHORIZED).",
         );
         responses["403"] = errorResponse(
           (route.ipAccess === true
@@ -780,12 +788,22 @@ export function generateOpenApi(
           "Rate limit exceeded (RATE_LIMITED), or tenant quota exceeded (QUOTA_EXCEEDED) when tenant quotas are configured.",
         );
         responses["502"] = errorResponse("Upstream request failed (UPSTREAM_ERROR).");
+        const introspects =
+          authMode === "oauth" ||
+          (authMode === "either" &&
+            (route.bearerTracks ?? ["jwt"]).includes("oauth"));
         if (
           route.resilience !== undefined ||
           route.pool !== undefined ||
+          introspects ||
           (route.canary?.pool !== undefined && route.canary.fallbackToStable !== true)
         ) {
           const causes: string[] = [];
+          if (introspects) {
+            causes.push(
+              "OAuth token introspection endpoint unavailable or malformed (INTROSPECTION_UNAVAILABLE / INTROSPECTION_MALFORMED, fail-closed)",
+            );
+          }
           if (route.resilience !== undefined) {
             causes.push("circuit breaker open for this route (CIRCUIT_OPEN)");
           }
@@ -803,7 +821,7 @@ export function generateOpenApi(
             );
           }
           responses["503"] = errorResponse(
-            `Upstream temporarily unavailable: ${causes.join(", or ")}.`,
+            `Temporarily unavailable: ${causes.join(", or ")}.`,
           );
           if (route.resilience?.timeoutMs !== undefined) {
             responses["504"] = errorResponse("Upstream request timed out (UPSTREAM_TIMEOUT).");
@@ -821,15 +839,22 @@ export function generateOpenApi(
           security:
             authMode === "jwt"
               ? [{ BearerAuth: [...(route.requiredScopes ?? [])] }]
-              : authMode === "mtls"
-                ? [{ MutualTlsAuth: [] }]
-                : authMode === "either"
-                  ? [
-                      { ApiKeyAuth: [] },
-                      { BearerAuth: [...(route.requiredScopes ?? [])] },
-                      ...(route.mtls === true ? [{ MutualTlsAuth: [] }] : []),
-                    ]
-                  : [{ ApiKeyAuth: [] }],
+              : authMode === "oauth"
+                ? [{ OAuthBearerAuth: [...(route.requiredScopes ?? [])] }]
+                : authMode === "mtls"
+                  ? [{ MutualTlsAuth: [] }]
+                  : authMode === "either"
+                    ? [
+                        { ApiKeyAuth: [] },
+                        ...((route.bearerTracks ?? ["jwt"]).includes("jwt")
+                          ? [{ BearerAuth: [...(route.requiredScopes ?? [])] }]
+                          : []),
+                        ...((route.bearerTracks ?? ["jwt"]).includes("oauth")
+                          ? [{ OAuthBearerAuth: [...(route.requiredScopes ?? [])] }]
+                          : []),
+                        ...(route.mtls === true ? [{ MutualTlsAuth: [] }] : []),
+                      ]
+                    : [{ ApiKeyAuth: [] }],
         };
         if (route.description !== undefined) operation["description"] = route.description;
         if (routeVersion !== undefined) {
@@ -901,7 +926,16 @@ export function generateOpenApi(
     }
   }
 
-  const usesJwt = routes.some((r) => r.auth === "jwt" || r.auth === "either");
+  const usesJwt = routes.some(
+    (r) =>
+      r.auth === "jwt" ||
+      (r.auth === "either" && (r.bearerTracks ?? ["jwt"]).includes("jwt")),
+  );
+  const usesOauth = routes.some(
+    (r) =>
+      r.auth === "oauth" ||
+      (r.auth === "either" && (r.bearerTracks ?? ["jwt"]).includes("oauth")),
+  );
   const usesMtls = routes.some((r) => r.auth === "mtls" || r.mtls === true);
   const document: OpenApiDocument = {
     openapi: "3.1.0",
@@ -928,6 +962,16 @@ export function generateOpenApi(
                 bearerFormat: "JWT",
                 description:
                   "OAuth 2.0 JWT bearer token, verified against the gateway's configured JWKS/secrets (HS256/RS256). Routes list their required scopes in the operation security requirement.",
+              },
+            }
+          : {}),
+        ...(usesOauth
+          ? {
+              OAuthBearerAuth: {
+                type: "http",
+                scheme: "bearer",
+                description:
+                  "Opaque OAuth 2.0 bearer token, validated against the issuer's RFC 7662 introspection endpoint (revocation-aware; positive answers cached only within a bounded TTL and never past token expiry). Routes list their required scopes in the operation security requirement.",
               },
             }
           : {}),

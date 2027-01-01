@@ -67,6 +67,14 @@ import {
   type ResolvedMtlsConfig,
 } from "./mtls.js";
 import {
+  IntrospectionConfigError,
+  IntrospectionError,
+  TokenIntrospector,
+  type OAuthIdentity,
+  type OAuthIntrospectionConfig,
+  type OAuthIntrospectionStats,
+} from "./introspection.js";
+import {
   CorsConfigError,
   corsActualHeaders,
   judgeCorsPreflight,
@@ -358,6 +366,20 @@ export {
   type ResolvedJwtConfig,
 } from "./jwt.js";
 export {
+  IntrospectionConfigError,
+  IntrospectionError,
+  resolveIntrospectionConfig,
+  TokenIntrospector,
+  DEFAULT_INTROSPECTION_CACHE_TTL_MS,
+  DEFAULT_INTROSPECTION_MAX_CACHE_ENTRIES,
+  type IntrospectionErrorCode,
+  type IntrospectFn,
+  type OAuthIdentity,
+  type OAuthIntrospectionConfig,
+  type OAuthIntrospectionStats,
+} from "./introspection.js";
+
+export {
   authenticateClientCertificate,
   certificateExpiryHeaders,
   MtlsAuthError,
@@ -498,6 +520,20 @@ export {
  *    with named `CERT_*` codes. Presenting a second credential kind
  *    alongside a certificate is `401 AUTH_METHOD_MIXED`. See
  *    `mtls.ts`.
+ * 18. OAuth token introspection (opt-in per route) — routes may
+ *    require an opaque bearer token (`auth: "oauth"`) validated
+ *    against the issuer's RFC 7662 introspection endpoint through a
+ *    caller-injected transport, so revocation is honored instead of
+ *    riding to expiry. Positive answers cache under the token's hash
+ *    for at most the configured TTL and never past the token's
+ *    `exp`; negative answers are never cached and evict positives;
+ *    an unreachable or malformed endpoint fails closed
+ *    (`503 INTROSPECTION_UNAVAILABLE` / `INTROSPECTION_MALFORMED`).
+ *    `"either"` routes accept introspected tokens alongside API keys
+ *    and JWTs (JWT-shaped tokens go to the JWT track when it is
+ *    configured, never falling back to introspection). Callers meter
+ *    under `oauth:<sub>` (or `oauth:<client_id>`). See
+ *    `introspection.ts`.
  *
  * The gateway is transport-agnostic: `handle()` takes a plain request object
  * and returns a plain response object. `server.ts` adapts it to `node:http`.
@@ -571,12 +607,14 @@ export interface UpstreamRequest {
   /** Tenant the caller belongs to (`default` when unassigned). */
   tenantId: string;
   /** Which credential track authenticated the request. */
-  authType: "api-key" | "jwt" | "mtls";
-  /** JWT `sub` claim; present only for JWT-authenticated requests. */
+  authType: "api-key" | "jwt" | "mtls" | "oauth";
+  /** Token subject; present for JWT- and OAuth-authenticated requests. */
   subject?: string;
+  /** OAuth `client_id`; present only for introspection-authenticated requests that report one. */
+  clientId?: string;
   /**
-   * Granted scopes; present for JWT- and mTLS-authenticated
-   * requests (token scope claim / certificate binding scopes).
+   * Granted scopes; present for JWT-, mTLS-, and OAuth-authenticated
+   * requests (token scope / certificate binding scopes).
    */
   scopes?: string[];
   /**
@@ -646,7 +684,7 @@ export interface RateLimitConfig {
  * plus a second valid credential kind is ambiguous identity and
  * fails closed as `401 AUTH_METHOD_MIXED`.
  */
-export type RouteAuthMode = "api-key" | "jwt" | "mtls" | "either";
+export type RouteAuthMode = "api-key" | "jwt" | "mtls" | "oauth" | "either";
 
 export interface RouteConfig {
   /** Path prefix this route owns, e.g. "/api". Longest matching prefix wins. */
@@ -657,16 +695,18 @@ export interface RouteConfig {
   methods?: string[];
   /**
    * Credential track for this route (default `"api-key"`). `"jwt"`
-   * and `"either"` require `GatewayOptions.jwt`; `"mtls"` and
-   * `"either"` accept certificates when `GatewayOptions.mtls` is
-   * configured (`"mtls"` without it is a construction error).
+   * requires `GatewayOptions.jwt`; `"oauth"` requires
+   * `GatewayOptions.oauthIntrospection`; `"mtls"` requires
+   * `GatewayOptions.mtls`. `"either"` accepts an API key plus
+   * whichever bearer/certificate tracks are configured (at least
+   * one of jwt / oauthIntrospection / mtls must be).
    */
   auth?: RouteAuthMode;
   /**
-   * Scopes a JWT token or certificate binding must carry (all of
-   * them) to call this route; insufficient scope is
+   * Scopes a JWT/OAuth token or certificate binding must carry (all
+   * of them) to call this route; insufficient scope is
    * `403 INSUFFICIENT_SCOPE` naming the missing scopes. Only valid
-   * with `auth: "jwt"`, `"mtls"`, or `"either"`; on an `"either"`
+   * with `auth: "jwt"`, `"mtls"`, `"oauth"`, or `"either"`; on an `"either"`
    * route, API-key callers are authorized by their route-prefix
    * permission instead and are not scope-gated.
    */
@@ -855,6 +895,16 @@ export interface GatewayOptions {
    */
   mtls?: MtlsConfig;
   /**
+   * OAuth token introspection (RFC 7662) for routes declaring
+   * `auth: "oauth"` (and opaque-token callers on `"either"` routes):
+   * the caller-injected transport to the issuer's introspection
+   * endpoint, positive-answer cache bounds, and issuer/audience
+   * allowlists. Configuring it with no route that can accept an
+   * opaque token (or declaring an `"oauth"` route without it) is a
+   * construction error. See `introspection.ts`.
+   */
+  oauthIntrospection?: OAuthIntrospectionConfig;
+  /**
    * OpenAPI document served at `GET /openapi.json`. Enabled by default;
    * the document is generated from the route table (including every
    * `requestSchema`) and needs no API key, so disable it where the
@@ -925,7 +975,7 @@ export interface KeyUsage {
   label: string;
   tenantId: string;
   /** Which credential track this principal authenticates with. */
-  authType: "api-key" | "jwt" | "mtls";
+  authType: "api-key" | "jwt" | "mtls" | "oauth";
   /** Every request attributed to this key (auth passed), whatever the outcome. */
   totalRequests: number;
   /** Requests forwarded to an upstream (including upstream 5xx and throws). */
@@ -1006,7 +1056,7 @@ export interface UsageLogEntry {
   keyId: string | null;
   tenantId: string | null;
   /** Credential track that authenticated; null when unattributed. */
-  authType: "api-key" | "jwt" | "mtls" | null;
+  authType: "api-key" | "jwt" | "mtls" | "oauth" | null;
   method: string;
   path: string;
   route: string | null;
@@ -1156,13 +1206,14 @@ interface KeyRecord {
  * enforcement machinery.
  */
 interface Principal {
-  /** API key id, `jwt:<sub>`, or the certificate binding's principal id. */
+  /** API key id, `jwt:<sub>`, `oauth:<sub>`, or the certificate binding's principal id. */
   id: string;
   tenantId: string;
-  kind: "api-key" | "jwt" | "mtls";
+  kind: "api-key" | "jwt" | "mtls" | "oauth";
   keyRecord?: KeyRecord;
   identity?: JwtIdentity;
   certIdentity?: MtlsIdentity;
+  oauthIdentity?: OAuthIdentity;
 }
 
 interface Bucket {
@@ -1448,6 +1499,8 @@ export class ApiGateway {
    * onto the finished response in `handle()` (after cache and
    * idempotency stores settle, like the traceparent echo).
    */
+  /** Token introspector; absent when no route accepts opaque tokens. */
+  private readonly oauth: TokenIntrospector | undefined;
   private readonly certWarningStore = new AsyncLocalStorage<{
     headers: Record<string, string>;
   }>();
@@ -1504,6 +1557,7 @@ export class ApiGateway {
     const seenPrefixes = new Set<string>();
     let jwtRouteCount = 0;
     let mtlsRouteCount = 0;
+    let oauthRouteCount = 0;
     let eitherRouteCount = 0;
     for (const route of options.routes) {
       if (typeof route.prefix !== "string" || !route.prefix.startsWith("/")) {
@@ -1533,14 +1587,16 @@ export class ApiGateway {
         route.auth !== "api-key" &&
         route.auth !== "jwt" &&
         route.auth !== "mtls" &&
+        route.auth !== "oauth" &&
         route.auth !== "either"
       ) {
         throw new GatewayConfigError(
-          `route ${route.prefix} auth must be "api-key", "jwt", "mtls", or "either": ${String(route.auth)}`,
+          `route ${route.prefix} auth must be "api-key", "jwt", "mtls", "oauth", or "either": ${String(route.auth)}`,
         );
       }
-      if (route.auth === "jwt" || route.auth === "either") jwtRouteCount += 1;
+      if (route.auth === "jwt") jwtRouteCount += 1;
       if (route.auth === "mtls") mtlsRouteCount += 1;
+      if (route.auth === "oauth") oauthRouteCount += 1;
       if (route.auth === "either") eitherRouteCount += 1;
       if (route.requiredScopes !== undefined) {
         if (
@@ -1554,7 +1610,7 @@ export class ApiGateway {
         }
         if ((route.auth ?? "api-key") === "api-key") {
           throw new GatewayConfigError(
-            `route ${route.prefix} requiredScopes needs auth "jwt", "mtls", or "either" (API-key callers are authorized by route permission, not scopes)`,
+            `route ${route.prefix} requiredScopes needs auth "jwt", "mtls", "oauth", or "either" (API-key callers are authorized by route permission, not scopes)`,
           );
         }
       }
@@ -1782,10 +1838,20 @@ export class ApiGateway {
     // JWT route is dead config the operator probably believes is on.
     if (jwtRouteCount > 0 && options.jwt === undefined) {
       throw new GatewayConfigError(
-        'routes declare auth "jwt"/"either" but GatewayOptions.jwt is not configured',
+        'routes declare auth "jwt" but GatewayOptions.jwt is not configured',
       );
     }
-    if (options.jwt !== undefined && jwtRouteCount === 0) {
+    if (
+      eitherRouteCount > 0 &&
+      options.jwt === undefined &&
+      options.oauthIntrospection === undefined &&
+      options.mtls === undefined
+    ) {
+      throw new GatewayConfigError(
+        'routes declare auth "either" but no bearer/certificate track is configured (set jwt, oauthIntrospection, and/or mtls)',
+      );
+    }
+    if (options.jwt !== undefined && jwtRouteCount === 0 && eitherRouteCount === 0) {
       throw new GatewayConfigError(
         'GatewayOptions.jwt is configured but no route declares auth "jwt" or "either"',
       );
@@ -1828,6 +1894,31 @@ export class ApiGateway {
             `mtls binding ${binding.principalId} references unknown tenant id: ${binding.tenantId}`,
           );
         }
+      }
+    }
+    // Same fail-closed wiring for the introspection track.
+    if (oauthRouteCount > 0 && options.oauthIntrospection === undefined) {
+      throw new GatewayConfigError(
+        'routes declare auth "oauth" but GatewayOptions.oauthIntrospection is not configured',
+      );
+    }
+    if (
+      options.oauthIntrospection !== undefined &&
+      oauthRouteCount === 0 &&
+      eitherRouteCount === 0
+    ) {
+      throw new GatewayConfigError(
+        'GatewayOptions.oauthIntrospection is configured but no route declares auth "oauth" or "either"',
+      );
+    }
+    if (options.oauthIntrospection !== undefined) {
+      try {
+        this.oauth = new TokenIntrospector(options.oauthIntrospection);
+      } catch (err) {
+        if (err instanceof IntrospectionConfigError) {
+          throw new GatewayConfigError(err.message);
+        }
+        throw err;
       }
     }
     // Deep-clone route declarations so later caller-side mutation of a
@@ -2654,6 +2745,16 @@ export class ApiGateway {
         ...(this.mtls !== undefined && route.auth === "either"
           ? { mtls: true as const }
           : {}),
+        // Which bearer tracks an "either" route actually accepts, so
+        // the spec never advertises a JWT track that is not wired.
+        ...(route.auth === "either"
+          ? {
+              bearerTracks: [
+                ...(this.jwt !== undefined ? ["jwt" as const] : []),
+                ...(this.oauth !== undefined ? ["oauth" as const] : []),
+              ],
+            }
+          : {}),
       };
     });
     return generateOpenApi(routes, this.openApiInfo);
@@ -2881,6 +2982,34 @@ export class ApiGateway {
     };
   }
 
+  /** OAuth introspection counters for operators. */
+  oauthIntrospectionStats(): OAuthIntrospectionStats {
+    if (this.oauth === undefined) {
+      return {
+        enabled: false,
+        authenticated: 0,
+        introspections: 0,
+        cacheHits: 0,
+        cacheMisses: 0,
+        coalesced: 0,
+        cacheSize: 0,
+        cacheEvictions: 0,
+        rejections: {},
+      };
+    }
+    return this.oauth.stats();
+  }
+
+  /**
+   * Drop a token's cached introspection answer (revocation webhook
+   * hook): the next request carrying it re-introspects immediately
+   * instead of riding the cache bound. Returns true when a cached
+   * entry was present.
+   */
+  invalidateOAuthToken(token: string): boolean {
+    return this.oauth?.invalidate(token) ?? false;
+  }
+
   /** Trace-context counters for operators. */
   tracingStats(): TracingStats {
     return { enabled: this.tracing.enabled, ...this.tracingCounters };
@@ -3043,9 +3172,35 @@ export class ApiGateway {
     const keyRecord = keyAuth.record;
     const deadKey = keyAuth.dead;
     const bearer = parseBearerToken(headers["authorization"]);
+    // Bearer-track dispatch is pinned: an "oauth" route always
+    // introspects; a JWT-shaped token (three segments) on a route
+    // that accepts JWTs goes to local verification only and never
+    // falls back to introspection when it fails (a revoked or
+    // expired JWT must not sneak in through the other track); any
+    // other bearer token on an "oauth"/"either" route (or an
+    // unmatched path, mirroring the JWT track) is introspected.
+    // Opaque tokens are never sent to the endpoint from routes that
+    // do not accept them.
+    const routeAuth = route?.auth ?? "api-key";
+    const jwtShaped = bearer !== undefined && bearer.split(".").length === 3;
+    const useJwtTrack =
+      bearer !== undefined &&
+      this.jwt !== undefined &&
+      routeAuth !== "oauth" &&
+      (route === undefined ||
+        routeAuth !== "either" ||
+        jwtShaped ||
+        this.oauth === undefined);
+    const useOauthTrack =
+      bearer !== undefined &&
+      bearer.length > 0 &&
+      this.oauth !== undefined &&
+      (routeAuth === "oauth" ||
+        ((route === undefined || routeAuth === "either") &&
+          !(jwtShaped && this.jwt !== undefined)));
     let identity: JwtIdentity | undefined;
     let jwtFailure: { code: string; message: string } | undefined;
-    if (bearer !== undefined && this.jwt !== undefined) {
+    if (useJwtTrack) {
       try {
         identity = verifyJwt(bearer, this.jwt, this.now());
       } catch (err) {
@@ -3086,6 +3241,28 @@ export class ApiGateway {
             kind: "jwt",
             identity,
           };
+    let oauthIdentity: OAuthIdentity | undefined;
+    let oauthFailure: IntrospectionError | undefined;
+    if (useOauthTrack) {
+      try {
+        oauthIdentity = await this.oauth!.authenticate(bearer!, this.now());
+      } catch (err) {
+        if (err instanceof IntrospectionError) {
+          oauthFailure = err;
+        } else {
+          throw err;
+        }
+      }
+    }
+    const oauthPrincipal: Principal | undefined =
+      oauthIdentity === undefined
+        ? undefined
+        : {
+            id: `oauth:${oauthIdentity.subject}`,
+            tenantId: oauthIdentity.tenantId ?? DEFAULT_TENANT_ID,
+            kind: "oauth",
+            oauthIdentity,
+          };
     // Certificate track: judged independently like the others. The
     // metadata comes from the transport adapter (terminator-verified),
     // never from a header. A failure is only *reported* on routes
@@ -3119,13 +3296,18 @@ export class ApiGateway {
           };
 
     if (route === undefined) {
-      const principal = keyPrincipal ?? jwtPrincipal ?? certPrincipal;
+      const principal =
+        keyPrincipal ?? jwtPrincipal ?? oauthPrincipal ?? certPrincipal;
       if (principal === undefined) {
         if (deadKey !== undefined) {
           return this.rejectDeadKey(deadKey, method, path, null);
         }
         if (certFailure !== undefined) {
           return this.rejectCertificate(certFailure, method, path, null);
+        }
+        if (oauthFailure !== undefined) {
+          this.record(null, method, path, null, oauthFailure.httpStatus, "oauth_rejected");
+          return oauthErrorResponse(oauthFailure);
         }
         if (jwtFailure !== undefined) {
           this.record(null, method, path, null, 401, "jwt_rejected");
@@ -3154,7 +3336,9 @@ export class ApiGateway {
     if (
       (authMode === "mtls" || authMode === "either") &&
       certPrincipal !== undefined &&
-      (keyPrincipal !== undefined || jwtPrincipal !== undefined)
+      (keyPrincipal !== undefined ||
+        jwtPrincipal !== undefined ||
+        oauthPrincipal !== undefined)
     ) {
       this.mtlsCounters.mixedMethodRejections += 1;
       this.touchUsage(certPrincipal).totalRequests += 1;
@@ -3162,7 +3346,7 @@ export class ApiGateway {
       return errorResponse(
         401,
         "AUTH_METHOD_MIXED",
-        "present exactly one credential kind: a client certificate must not be combined with an API key or JWT",
+        "present exactly one credential kind: a client certificate must not be combined with an API key or bearer credential",
         { "x-gateway-route": route.prefix },
       );
     }
@@ -3173,7 +3357,9 @@ export class ApiGateway {
           ? jwtPrincipal
           : authMode === "mtls"
             ? certPrincipal
-            : (keyPrincipal ?? jwtPrincipal ?? certPrincipal);
+            : authMode === "oauth"
+              ? oauthPrincipal
+              : (keyPrincipal ?? jwtPrincipal ?? oauthPrincipal ?? certPrincipal);
     if (principal === undefined) {
       if (
         (authMode === "api-key" || authMode === "either") &&
@@ -3188,6 +3374,20 @@ export class ApiGateway {
         return this.rejectCertificate(certFailure, method, path, route.prefix);
       }
       if (
+        (authMode === "oauth" || authMode === "either") &&
+        oauthFailure !== undefined
+      ) {
+        this.record(
+          null,
+          method,
+          path,
+          route.prefix,
+          oauthFailure.httpStatus,
+          "oauth_rejected",
+        );
+        return oauthErrorResponse(oauthFailure);
+      }
+      if (
         (authMode === "jwt" || authMode === "either") &&
         bearer !== undefined &&
         jwtFailure !== undefined
@@ -3197,12 +3397,14 @@ export class ApiGateway {
       }
       const wrongKind =
         authMode === "jwt"
-          ? (keyPrincipal ?? certPrincipal)
+          ? (keyPrincipal ?? oauthPrincipal ?? certPrincipal)
           : authMode === "api-key"
-            ? (jwtPrincipal ?? certPrincipal)
+            ? (jwtPrincipal ?? oauthPrincipal ?? certPrincipal)
             : authMode === "mtls"
-              ? (keyPrincipal ?? jwtPrincipal)
-              : undefined;
+              ? (keyPrincipal ?? jwtPrincipal ?? oauthPrincipal)
+              : authMode === "oauth"
+                ? (keyPrincipal ?? jwtPrincipal ?? certPrincipal)
+                : undefined;
       if (wrongKind !== undefined) {
         this.touchUsage(wrongKind).totalRequests += 1;
         this.record(wrongKind, method, path, route.prefix, 401, "unauthorized");
@@ -3222,6 +3424,14 @@ export class ApiGateway {
           401,
           "JWT_MISSING_TOKEN",
           "this route requires a JWT bearer token",
+          { "www-authenticate": 'Bearer realm="api-gateway"' },
+        );
+      }
+      if (authMode === "oauth") {
+        return errorResponse(
+          401,
+          "OAUTH_MISSING_TOKEN",
+          "this route requires an OAuth bearer token",
           { "www-authenticate": 'Bearer realm="api-gateway"' },
         );
       }
@@ -3254,20 +3464,36 @@ export class ApiGateway {
     //    tenant (an unknown tenant never silently bills `default`;
     //    certificate binding tenants are checked at construction),
     //    and token/binding scopes must cover requiredScopes.
-    if (principal.kind === "jwt" || principal.kind === "mtls") {
-      if (principal.kind === "jwt" && !this.quotas.has(principal.tenantId)) {
+    if (
+      principal.kind === "jwt" ||
+      principal.kind === "mtls" ||
+      principal.kind === "oauth"
+    ) {
+      if (
+        (principal.kind === "jwt" || principal.kind === "oauth") &&
+        !this.quotas.has(principal.tenantId)
+      ) {
         usage.forbidden += 1;
-        this.record(principal, method, path, route.prefix, 403, "jwt_unknown_tenant");
+        this.record(
+          principal,
+          method,
+          path,
+          route.prefix,
+          403,
+          principal.kind === "jwt" ? "jwt_unknown_tenant" : "oauth_unknown_tenant",
+        );
         return errorResponse(
           403,
-          "JWT_UNKNOWN_TENANT",
+          principal.kind === "jwt" ? "JWT_UNKNOWN_TENANT" : "OAUTH_UNKNOWN_TENANT",
           `token tenant "${principal.tenantId}" is not a declared tenant`,
           { "x-gateway-route": route.prefix },
         );
       }
       if (route.requiredScopes !== undefined) {
         const granted = new Set(
-          principal.identity?.scopes ?? principal.certIdentity!.scopes,
+          principal.identity?.scopes ??
+            principal.oauthIdentity?.scopes ??
+            principal.certIdentity!.scopes,
         );
         const missing = route.requiredScopes.filter((s) => !granted.has(s));
         if (missing.length > 0) {
@@ -3280,7 +3506,7 @@ export class ApiGateway {
               // RFC 6750 challenge only where a bearer credential
               // was presented; certificate callers get the named
               // body without a challenge they cannot answer.
-              ...(principal.kind === "jwt"
+              ...(principal.kind === "jwt" || principal.kind === "oauth"
                 ? {
                     "www-authenticate": `Bearer realm="api-gateway", error="insufficient_scope", scope="${route.requiredScopes.join(" ")}"`,
                   }
@@ -3290,7 +3516,7 @@ export class ApiGateway {
             body: JSON.stringify({
               error: {
                 code: "INSUFFICIENT_SCOPE",
-                message: `${principal.kind === "jwt" ? "token" : "certificate binding"} is missing required scope(s): ${missing.join(", ")}`,
+                message: `${principal.kind === "mtls" ? "certificate binding" : "token"} is missing required scope(s): ${missing.join(", ")}`,
                 requiredScopes: [...route.requiredScopes],
                 missingScopes: missing,
               },
@@ -3944,6 +4170,15 @@ export class ApiGateway {
         ...(key.identity?.subject !== undefined
           ? { subject: key.identity.subject, scopes: [...key.identity.scopes] }
           : {}),
+        ...(key.oauthIdentity !== undefined
+          ? {
+              subject: key.oauthIdentity.subject,
+              scopes: [...key.oauthIdentity.scopes],
+              ...(key.oauthIdentity.clientId !== undefined
+                ? { clientId: key.oauthIdentity.clientId }
+                : {}),
+            }
+          : {}),
         ...(key.certIdentity !== undefined
           ? {
               scopes: [...key.certIdentity.scopes],
@@ -4359,6 +4594,7 @@ export class ApiGateway {
         keyId: principal.id,
         label:
           principal.identity?.subject ??
+          principal.oauthIdentity?.subject ??
           principal.certIdentity?.label ??
           principal.keyRecord?.label ??
           "",
@@ -4548,6 +4784,15 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "mtls" && method === "GET") {
       return jsonResponse(200, { mtls: this.mtlsStats() });
+    }
+    if (
+      segments.length === 2 &&
+      segments[1] === "oauth-introspection" &&
+      method === "GET"
+    ) {
+      return jsonResponse(200, {
+        oauthIntrospection: this.oauthIntrospectionStats(),
+      });
     }
     if (segments.length === 2 && segments[1] === "cors" && method === "GET") {
       return jsonResponse(200, { cors: this.corsStats() });
@@ -4755,6 +5000,18 @@ function parseBearerToken(authorization: string | undefined): string | undefined
   const match = /^Bearer(?:\s+(.*))?$/i.exec(authorization.trim());
   if (match === null) return undefined;
   return (match[1] ?? "").trim();
+}
+
+/** Named introspection failure: 401 for the token, 503 for the endpoint. */
+function oauthErrorResponse(failure: IntrospectionError): GatewayResponse {
+  return errorResponse(failure.httpStatus, failure.code, failure.message, {
+    ...(failure.httpStatus === 401
+      ? {
+          "www-authenticate":
+            'Bearer realm="api-gateway", error="invalid_token"',
+        }
+      : {}),
+  });
 }
 
 /** RFC 6750 invalid_token response for a presented-but-invalid JWT. */

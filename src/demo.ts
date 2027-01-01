@@ -755,6 +755,90 @@ async function main(): Promise<void> {
     console.log(`mtls stats: ${JSON.stringify(mtlsGateway.mtlsStats())}`);
   }
 
+  console.log("== oauth introspection: /me requires an active opaque token ==");
+  {
+    // In production this transport POSTs the token to the issuer's
+    // RFC 7662 endpoint with client auth; here a map stands in.
+    const issued = new Map<string, unknown>([
+      [
+        "opaque-alice",
+        {
+          active: true,
+          sub: "alice",
+          client_id: "web-app",
+          scope: "profile:read",
+          exp: Math.floor(nowMs / 1000) + 3600,
+        },
+      ],
+      ["opaque-revoked", { active: false }],
+    ]);
+    let introspections = 0;
+    const oauthGateway = new ApiGateway({
+      routes: [
+        {
+          prefix: "/me",
+          upstream: "echo",
+          auth: "oauth",
+          requiredScopes: ["profile:read"],
+        },
+      ],
+      upstreams: {
+        echo: (req) => ({
+          status: 200,
+          body: JSON.stringify({ principal: req.keyId, authType: req.authType }),
+        }),
+      },
+      oauthIntrospection: {
+        introspect: (token) => {
+          introspections += 1;
+          return issued.get(token) ?? { active: false };
+        },
+      },
+      now: () => nowMs,
+    });
+    const show = (label: string, res: GatewayResponse) =>
+      console.log(`${label}: ${res.status} ${res.body}`);
+    show("no token", await oauthGateway.handle({ method: "GET", path: "/me/profile" }));
+    show(
+      "active token",
+      await oauthGateway.handle({
+        method: "GET",
+        path: "/me/profile",
+        headers: { authorization: "Bearer opaque-alice" },
+      }),
+    );
+    show(
+      "active again (cached)",
+      await oauthGateway.handle({
+        method: "GET",
+        path: "/me/profile",
+        headers: { authorization: "Bearer opaque-alice" },
+      }),
+    );
+    // Issuer revokes; the webhook hook drops the cached answer.
+    issued.set("opaque-alice", { active: false });
+    oauthGateway.invalidateOAuthToken("opaque-alice");
+    show(
+      "revoked + invalidated",
+      await oauthGateway.handle({
+        method: "GET",
+        path: "/me/profile",
+        headers: { authorization: "Bearer opaque-alice" },
+      }),
+    );
+    show(
+      "revoked token",
+      await oauthGateway.handle({
+        method: "GET",
+        path: "/me/profile",
+        headers: { authorization: "Bearer opaque-revoked" },
+      }),
+    );
+    console.log(
+      `introspection calls: ${introspections}; stats: ${JSON.stringify(oauthGateway.oauthIntrospectionStats())}`,
+    );
+  }
+
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({
     method: "GET",
