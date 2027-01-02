@@ -234,14 +234,17 @@ export class TenantQuotaTracker {
    * Decide whether a request may proceed, without counting it. A hard
    * over-quota decision records one rejection; a soft tenant is always
    * allowed and its snapshot reports `exceeded` once past the limit.
+   * `units` is what admission will charge (default 1): a hard tenant
+   * is over quota when `used + units` would pass the limit, so a
+   * multi-unit charge is never partially admitted.
    */
-  check(tenantId: string, nowMs: number): QuotaCheck {
+  check(tenantId: string, nowMs: number, units = 1): QuotaCheck {
     const tenant = this.tenant(tenantId);
     const state = this.rollWindow(tenant, nowMs);
     if (
       tenant.quota !== undefined &&
       tenant.quota.overage === "hard" &&
-      state.used >= tenant.quota.limit
+      state.used + units > tenant.quota.limit
     ) {
       state.quotaRejections += 1;
       return { allowed: false, snapshot: this.snapshotOf(tenant, state) };
@@ -249,12 +252,22 @@ export class TenantQuotaTracker {
     return { allowed: true, snapshot: this.snapshotOf(tenant, state) };
   }
 
-  /** Count one admitted request against the tenant and the key. */
-  commit(tenantId: string, keyId: string, nowMs: number): TenantQuotaSnapshot {
+  /**
+   * Count one admitted request against the tenant and the key.
+   * `units` defaults to 1; a GraphQL route folding query complexity
+   * into the quota charges more (see `graphql.ts`). Usage that lands
+   * exactly on the limit is admitted; the next unit is over quota.
+   */
+  commit(
+    tenantId: string,
+    keyId: string,
+    nowMs: number,
+    units = 1,
+  ): TenantQuotaSnapshot {
     const tenant = this.tenant(tenantId);
     const state = this.rollWindow(tenant, nowMs);
-    state.used += 1;
-    state.perKeyUsed.set(keyId, (state.perKeyUsed.get(keyId) ?? 0) + 1);
+    state.used += units;
+    state.perKeyUsed.set(keyId, (state.perKeyUsed.get(keyId) ?? 0) + units);
     return this.snapshotOf(tenant, state);
   }
 

@@ -161,6 +161,15 @@ import {
   type CanarySnapshot,
   type CanaryVariant,
 } from "./canary.js";
+import {
+  analyzeGraphQLQuery,
+  GraphQLConfigError,
+  resolveGraphQLConfig,
+  type GraphQLQueryMetrics,
+  type GraphQLRouteConfig,
+  type GraphQLRouteStats,
+  type ResolvedGraphQLConfig,
+} from "./graphql.js";
 
 export {
   cidrContains,
@@ -396,6 +405,17 @@ export {
   type ResolvedMtlsBinding,
   type ResolvedMtlsConfig,
 } from "./mtls.js";
+export {
+  analyzeGraphQLQuery,
+  GraphQLConfigError,
+  resolveGraphQLConfig,
+  type GraphQLQueryMetrics,
+  type GraphQLRejectionCode,
+  type GraphQLRouteConfig,
+  type GraphQLRouteStats,
+  type GraphQLVerdict,
+  type ResolvedGraphQLConfig,
+} from "./graphql.js";
 
 /**
  * api-gateway-ts core.
@@ -822,6 +842,21 @@ export interface RouteConfig {
    * transport peer matches `trustedProxies`. See `ip-access.ts`.
    */
   ipAccess?: IpAccessConfig;
+  /**
+   * Optional GraphQL query-cost guard for a single-endpoint route:
+   * depth, complexity (per-field weights × ancestor list sizes,
+   * aliases charged per occurrence), field/alias caps, and an
+   * introspection policy, judged after auth and the request-schema
+   * contract and before burst, quota, breaker, and bucket, so a
+   * rejected query consumes none of them. The body is the usual
+   * GraphQL JSON envelope (`{ query, variables?, operationName? }`,
+   * or a batch array of envelopes); a `GET` may carry `?query=`.
+   * Rejections are `400` with a named `QUERY_*` /
+   * `INTROSPECTION_DISABLED` code and the score breakdown; admitted
+   * queries carry `x-graphql-complexity` / `x-graphql-depth`
+   * headers. See `graphql.ts`.
+   */
+  graphql?: GraphQLRouteConfig;
   /** OpenAPI operation summary. Defaults to a generated per-method line. */
   summary?: string;
   /** OpenAPI operation description. */
@@ -1471,6 +1506,19 @@ export class ApiGateway {
       forwardedIgnored: number;
     }
   >();
+  /** Resolved GraphQL guard per route prefix; absent = guard off. */
+  private readonly graphqlByRoute = new Map<string, ResolvedGraphQLConfig>();
+  private readonly graphqlCounters = new Map<
+    string,
+    {
+      checked: number;
+      admitted: number;
+      rejected: number;
+      rejectionsByCode: Record<string, number>;
+      admittedComplexity: number;
+      maxAdmittedComplexity: number;
+    }
+  >();
   /** Live canary split per route prefix; absent = no canary variant. */
   private readonly canaryByRoute = new Map<string, CanarySplit>();
   /** Canary-variant pool per route prefix, when the canary is a pool. */
@@ -1640,6 +1688,24 @@ export class ApiGateway {
           }
         } catch (err) {
           if (err instanceof ContractConfigError) {
+            throw new GatewayConfigError(err.message);
+          }
+          throw err;
+        }
+      }
+      if (route.graphql !== undefined) {
+        try {
+          this.graphqlByRoute.set(route.prefix, resolveGraphQLConfig(route.graphql));
+          this.graphqlCounters.set(route.prefix, {
+            checked: 0,
+            admitted: 0,
+            rejected: 0,
+            rejectionsByCode: {},
+            admittedComplexity: 0,
+            maxAdmittedComplexity: 0,
+          });
+        } catch (err) {
+          if (err instanceof GraphQLConfigError) {
             throw new GatewayConfigError(err.message);
           }
           throw err;
@@ -2658,6 +2724,26 @@ export class ApiGateway {
         bytesIn: counters.bytesIn,
         bytesOut: counters.bytesOut,
         skips: { ...counters.skips },
+      });
+    }
+    return out;
+  }
+
+  /**
+   * GraphQL guard counters per route that declares one: queries
+   * checked, admitted, rejected by named code, and admitted
+   * complexity totals. Shape summaries only — variable values are
+   * never recorded.
+   */
+  graphqlStats(): GraphQLRouteStats[] {
+    const out: GraphQLRouteStats[] = [];
+    for (const route of this.routes) {
+      const counters = this.graphqlCounters.get(route.prefix);
+      if (counters === undefined) continue;
+      out.push({
+        prefix: route.prefix,
+        ...counters,
+        rejectionsByCode: { ...counters.rejectionsByCode },
       });
     }
     return out;
@@ -3829,6 +3915,139 @@ export class ApiGateway {
       }
     }
 
+    // 7b. GraphQL query-cost guard (routes that opt in). Judged after
+    //     auth, permission, version, contract, and schema — route
+    //     facts stay behind auth — and before burst, quota, breaker,
+    //     and bucket, so a rejected query consumes none of them and
+    //     never reaches the upstream. An admitted query's complexity
+    //     may fold into the tenant quota (quotaUnits, charged at the
+    //     usual commit point below); the rate-limit bucket still
+    //     charges one token per HTTP request, batch included.
+    let graphqlQuotaUnits = 1;
+    let graphqlHeaders: Record<string, string> = {};
+    const graphqlPolicy = this.graphqlByRoute.get(route.prefix);
+    if (graphqlPolicy !== undefined) {
+      const counters = this.graphqlCounters.get(route.prefix)!;
+      counters.checked += 1;
+      const envelopes: { query: unknown; variables: unknown; operationName: unknown }[] =
+        [];
+      let envelopeError: string | undefined;
+      if (method === "GET") {
+        const params = new URLSearchParams(rawPath.split("?").slice(1).join("?"));
+        let variables: unknown;
+        const rawVariables = params.get("variables");
+        if (rawVariables !== null) {
+          try {
+            variables = JSON.parse(rawVariables);
+          } catch {
+            envelopeError = "variables query parameter is not valid JSON";
+          }
+        }
+        envelopes.push({
+          query: params.get("query") ?? undefined,
+          variables,
+          operationName: params.get("operationName") ?? undefined,
+        });
+      } else {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          envelopeError = "request body is not valid JSON";
+        }
+        if (envelopeError === undefined) {
+          const items = Array.isArray(parsed) ? parsed : [parsed];
+          if (items.length === 0) envelopeError = "batch must not be empty";
+          for (const item of items) {
+            if (typeof item !== "object" || item === null || Array.isArray(item)) {
+              envelopeError = "each GraphQL envelope must be an object";
+              break;
+            }
+            const record = item as Record<string, unknown>;
+            envelopes.push({
+              query: record["query"],
+              variables: record["variables"],
+              operationName: record["operationName"],
+            });
+          }
+        }
+      }
+      let rejection:
+        | { code: string; message: string; metrics: GraphQLQueryMetrics | undefined }
+        | undefined =
+        envelopeError === undefined
+          ? undefined
+          : { code: "QUERY_MALFORMED", message: envelopeError, metrics: undefined };
+      let totalComplexity = 0;
+      let maxDepthSeen = 0;
+      let totalQuotaUnits = 0;
+      if (rejection === undefined) {
+        for (const envelope of envelopes) {
+          const verdict = analyzeGraphQLQuery(
+            envelope.query,
+            envelope.variables,
+            envelope.operationName,
+            graphqlPolicy,
+          );
+          if (!verdict.allowed) {
+            rejection = {
+              code: verdict.code,
+              message: verdict.message,
+              metrics: verdict.metrics,
+            };
+            break;
+          }
+          totalComplexity += verdict.metrics.complexity;
+          maxDepthSeen = Math.max(maxDepthSeen, verdict.metrics.depth);
+          totalQuotaUnits += verdict.quotaUnits;
+        }
+      }
+      if (rejection !== undefined) {
+        releaseIdem();
+        counters.rejected += 1;
+        counters.rejectionsByCode[rejection.code] =
+          (counters.rejectionsByCode[rejection.code] ?? 0) + 1;
+        this.record(key, method, path, route.prefix, 400, "graphql_rejected");
+        return {
+          status: 400,
+          headers: {
+            "content-type": "application/json",
+            ...versionHeaders,
+            "x-gateway-route": route.prefix,
+          },
+          body: JSON.stringify({
+            error: {
+              code: rejection.code,
+              message: rejection.message,
+              ...(rejection.metrics === undefined
+                ? {}
+                : {
+                    complexity: rejection.metrics.complexity,
+                    depth: rejection.metrics.depth,
+                    fieldCount: rejection.metrics.fieldCount,
+                    aliasCount: rejection.metrics.aliasCount,
+                    limits: {
+                      maxDepth: graphqlPolicy.maxDepth,
+                      maxComplexity: graphqlPolicy.maxComplexity,
+                    },
+                  }),
+            },
+          }),
+        };
+      }
+      counters.admitted += 1;
+      counters.admittedComplexity += totalComplexity;
+      counters.maxAdmittedComplexity = Math.max(
+        counters.maxAdmittedComplexity,
+        totalComplexity,
+      );
+      graphqlQuotaUnits = Math.max(1, totalQuotaUnits);
+      graphqlHeaders = {
+        "x-graphql-complexity": String(totalComplexity),
+        "x-graphql-depth": String(maxDepthSeen),
+      };
+    }
+
     // 8. Burst heuristic: count this authorized attempt, then judge.
     const state = this.abuseState(key.id);
     this.pruneAbuse(state);
@@ -3851,7 +4070,7 @@ export class ApiGateway {
     //    spending a probe slot or a bucket token. The request is only
     //    counted against the quota once it is admitted past the bucket
     //    (step 11), so breaker/rate-limit rejections never consume it.
-    let quotaCheck = this.quotas.check(key.tenantId, this.now());
+    let quotaCheck = this.quotas.check(key.tenantId, this.now(), graphqlQuotaUnits);
     const quotaRejection = (): GatewayResponse => {
       releaseIdem();
       if (usage !== undefined) usage.quotaRejections += 1;
@@ -3932,7 +4151,7 @@ export class ApiGateway {
       }
       releaseFairSlot = admission.release;
       queueWaitedMs = admission.waitedMs;
-      quotaCheck = this.quotas.check(key.tenantId, this.now());
+      quotaCheck = this.quotas.check(key.tenantId, this.now(), graphqlQuotaUnits);
       if (!quotaCheck.allowed) {
         releaseFairSlot();
         return quotaRejection();
@@ -4057,6 +4276,7 @@ export class ApiGateway {
     const bucket = this.consumeToken(key.id, route.prefix, limit);
     const rateHeaders: Record<string, string> = {
       ...versionHeaders,
+      ...graphqlHeaders,
       "x-ratelimit-limit": String(limit.capacity),
       "x-ratelimit-remaining": String(Math.floor(Math.max(0, bucket.tokens))),
       ...quotaHeaders(quotaCheck.snapshot),
@@ -4085,7 +4305,9 @@ export class ApiGateway {
     // limit) and refresh the quota headers to post-admission values.
     Object.assign(
       rateHeaders,
-      quotaHeaders(this.quotas.commit(key.tenantId, key.id, this.now())),
+      quotaHeaders(
+        this.quotas.commit(key.tenantId, key.id, this.now(), graphqlQuotaUnits),
+      ),
     );
 
     // 12. Proxy to the upstream, applying the timeout/retry policy. The
@@ -4802,6 +5024,9 @@ export class ApiGateway {
     }
     if (segments.length === 2 && segments[1] === "fair-queue" && method === "GET") {
       return jsonResponse(200, { fairQueue: this.fairQueueStats() });
+    }
+    if (segments.length === 2 && segments[1] === "graphql" && method === "GET") {
+      return jsonResponse(200, { graphql: this.graphqlStats() });
     }
     if (segments.length === 2 && segments[1] === "contracts" && method === "GET") {
       return jsonResponse(200, { contracts: this.contractStats() });

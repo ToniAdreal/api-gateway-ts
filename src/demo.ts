@@ -839,6 +839,44 @@ async function main(): Promise<void> {
     );
   }
 
+  console.log("== graphql guard: /graphql bounds query depth and complexity ==");
+  {
+    const gqlGateway = new ApiGateway({
+      routes: [
+        {
+          prefix: "/graphql",
+          upstream: "echo",
+          graphql: { maxDepth: 5, maxComplexity: 100, quotaUnitsPerComplexity: 10 },
+        },
+      ],
+      upstreams: {
+        echo: () => ({
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ data: {} }),
+        }),
+      },
+      now: () => nowMs,
+    });
+    const gqlKey = gqlGateway.createKey({ allowedPrefixes: ["/graphql"] });
+    const show = (label: string, res: GatewayResponse) =>
+      console.log(
+        `${label}: ${res.status} complexity=${res.headers["x-graphql-complexity"] ?? "-"} ${res.body}`,
+      );
+    const post = (query: string) =>
+      gqlGateway.handle({
+        method: "POST",
+        path: "/graphql",
+        headers: { "x-api-key": gqlKey.apiKey },
+        body: JSON.stringify({ query }),
+      });
+    show("in budget", await post("{ users(first: 10) { id name } }"));
+    show("alias amplification", await post("{ a: users(first: 40) { id } b: users(first: 40) { id } }"));
+    show("too deep", await post("{ a { b { c { d { e { f } } } } } }"));
+    show("introspection", await post("{ __schema { types { name } } }"));
+    console.log(`graphql stats: ${JSON.stringify(gqlGateway.graphqlStats())}`);
+  }
+
   console.log("== admin: circuits ==");
   const circuits = await gateway.handle({
     method: "GET",
